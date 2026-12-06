@@ -201,8 +201,9 @@ func publishAndWatch(t *testing.T, mod func(*config)) {
 		t.Fatalf("status live: %d %+v", code, m)
 	}
 
-	// The streamer leaves: the viewer is told
+	// The streamer stops (a close frame: on purpose): the viewer is told at once
 	_ = pub.pc.Close()
+	_ = pub.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	_ = pub.ws.Close()
 	select {
 	case <-ended:

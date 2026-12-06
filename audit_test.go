@@ -90,12 +90,12 @@ func TestVoiceBadOfferDropped(t *testing.T) {
 func TestStreamRoomsPerPerson(t *testing.T) {
 	s, _ := newTestServer(t, nil)
 	for i, name := range []string{"u", "u:cam", "u:third"} {
-		_, err := s.openRoom(name, "u", &conn{})
+		_, _, err := s.openRoom(name, "u", "", &conn{})
 		if (i < 2) != (err == nil) {
 			t.Fatal(name, err)
 		}
 	}
-	if _, err := s.openRoom("v", "v", &conn{}); err != nil {
+	if _, _, err := s.openRoom("v", "v", "", &conn{}); err != nil {
 		t.Fatal("another person refused:", err)
 	}
 }

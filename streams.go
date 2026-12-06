@@ -17,6 +17,14 @@ package main
 //	server -> {"type":"layer","layer":L,"q":Q,"layers":[…]} the layer sent to the viewer
 //	server -> {"type":"ended"} when the room's streamer leaves, {"type":"error","message":…}
 //
+// A streamer whose connection drops (its socket closes without a close frame, with the close code 4000 "back
+// soon", or its PeerConnection fails) isn't ended at once: its room, its live entry and its viewers wait pubGrace
+// for it. A publish of the same room by the same person within that time takes the room over: the viewers keep
+// their connections and tracks, and the new connection's packets go on in them with the numbers carried on, so they
+// only see the picture stand still for a moment. A publish from the same device ("dev") also takes over a room
+// whose old connection the server still thinks alive (the app came back on a new socket before the old one timed
+// out). A stream ended on purpose (a close frame, any other code) ends at once, as before.
+//
 // GET /streams/status?room=R&token=… answers {"live":bool,"viewers":n,"bytes":b,"sfuBytes":t,"mode":…,"p2p":n}: live and
 // viewers through the SFU, the media bytes the SFU got for R and for every stream since it started, and for a P2P
 // stream (p2p.go) "mode":"p2p" with its peer-to-peer viewer count.
@@ -35,6 +43,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -111,8 +120,14 @@ type room struct {
 	mu        sync.Mutex
 	publisher *webrtc.PeerConnection
 	pubConn   *conn
+	dev       string // the publishing app's device ("" unknown)
+	// The streamer's connection dropped: the room waits pubGrace for it (lostGen tells a newer drop from an older)
+	lost      bool
+	lostGen   uint64
 	tracks    []*webrtc.TrackLocalStaticRTP
-	ssrcs     []webrtc.SSRC // the publisher's video SSRCs, for key frame requests
+	feeds     []*feed                // the plain tracks (not simulcast layers) and who feeds them
+	simOwner  *webrtc.PeerConnection // the publisher whose layers feed the simulcast switchers
+	ssrcs     []webrtc.SSRC          // the publisher's video SSRCs, for key frame requests
 	subs      map[*subscriber]bool
 	lastKey   time.Time                 // the last key frame asked of the streamer (asked at most twice a second)
 	ended     bool                      // endRoom ran: no new viewers
@@ -137,7 +152,7 @@ func (s *server) handleStreamStatus(w http.ResponseWriter, r *http.Request) {
 	live, viewers, bytes := false, 0, int64(0)
 	if rm != nil {
 		rm.mu.Lock()
-		live = (rm.publisher != nil || (rm.local && rm.localLive.Load())) && (len(rm.tracks) > 0 || rm.sim != nil)
+		live = (rm.publisher != nil || rm.lost || (rm.local && rm.localLive.Load())) && (len(rm.tracks) > 0 || rm.sim != nil)
 		viewers = len(rm.subs)
 		rm.mu.Unlock()
 		bytes = rm.bytes.Load()
@@ -173,6 +188,7 @@ func (s *server) handleStreams(w http.ResponseWriter, r *http.Request) {
 	var pc *webrtc.PeerConnection
 	var sub *subscriber
 	var rm *room
+	var readErr error // why the connection ended (nil: we ended it)
 	defer func() {
 		c.gone.Store(true)
 		_ = ws.Close()
@@ -180,7 +196,11 @@ func (s *server) handleStreams(w http.ResponseWriter, r *http.Request) {
 			if sub != nil {
 				rm.removeSub(sub)
 			} else if pc != nil {
-				s.endRoom(rm, pc)
+				if backSoon(readErr) {
+					s.losePublisher(rm, pc, false)
+				} else {
+					s.endPublisher(rm, pc, c)
+				}
 			}
 		}
 		if pc != nil {
@@ -208,6 +228,7 @@ func (s *server) handleStreams(w http.ResponseWriter, r *http.Request) {
 	for {
 		var m message
 		if err := ws.ReadJSON(&m); err != nil {
+			readErr = err
 			return
 		}
 		_ = ws.SetReadDeadline(time.Now().Add(busReadTimeout))
@@ -246,7 +267,8 @@ func (s *server) handleStreams(w http.ResponseWriter, r *http.Request) {
 				c.send(message{Type: "error", Message: "a stream has a picture and its sound"})
 				return
 			}
-			rm, err = s.openRoom(m.Room, uid, c)
+			var adopted bool
+			rm, adopted, err = s.openRoom(m.Room, uid, clip(m.Dev, 64), c)
 			if err != nil {
 				rm = nil
 				c.send(message{Type: "error", Message: err.Error()})
@@ -261,7 +283,11 @@ func (s *server) handleStreams(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if s.hub != nil && !callRoom { // a call's sound isn't a stream anyone sees live
-				s.hub.setLive(rm.name, uid, clip(m.Title, 80), clip(m.Dev, 64), comm, true)
+				if adopted {
+					s.hub.keepLive(rm.name, uid, clip(m.Title, 80), clip(m.Dev, 64), comm)
+				} else {
+					s.hub.setLive(rm.name, uid, clip(m.Title, 80), clip(m.Dev, 64), comm, true)
+				}
 			}
 		case "subscribe":
 			if pc != nil {
@@ -322,10 +348,10 @@ func (s *server) handleStreams(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// openRoom makes the room c will stream to.
-func (s *server) openRoom(name, uid string, c *conn) (*room, error) {
+// openRoom makes the room c will stream to, or gives it the room its streamer is coming back to (adopted).
+func (s *server) openRoom(name, uid, dev string, c *conn) (*room, bool, error) {
 	if name == "" || len(name) > 200 {
-		return nil, errors.New("bad room name")
+		return nil, false, errors.New("bad room name")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -338,24 +364,113 @@ func (s *server) openRoom(name, uid string, c *conn) (*room, error) {
 	}
 	mine += s.p2pCount(uid, name) // and its peer-to-peer ones (p2p.go)
 	if mine >= 2 {
-		return nil, errors.New("you already have two streams live")
+		return nil, false, errors.New("you already have two streams live")
 	}
 	if old := s.rooms[name]; old != nil {
 		// Every app has the key, so a room name is no proof of who streams: while the streamer is still
-		// connected, nobody else takes the room over. Once its connection is gone (a restart), it's let go.
+		// connected, nobody else takes the room over, except the same device coming back on a new connection.
+		// A room whose streamer dropped (waiting for it) is taken over with its viewers; one whose connection is
+		// gone for good (a restart) is let go.
 		old.mu.Lock()
 		owner := old.pubConn
+		alive := owner != nil && !owner.gone.Load()
+		waiting := old.lost && !old.ended
+		sameDev := dev != "" && old.dev == dev && alive && !old.ended && old.publisher != nil
+		if !old.local && !isCallRoom(name) && (waiting || sameDev) {
+			prev := old.publisher
+			old.publisher = nil
+			old.pubConn = c
+			old.dev = dev
+			old.lost = false
+			old.lostGen++
+			old.ssrcs = nil
+			old.mu.Unlock()
+			log.Printf("[%s] streamer back on a new connection: the room and its viewers stay", name)
+			if prev != nil {
+				go func() { _ = prev.Close() }()
+			}
+			if alive && owner != c && owner.ws != nil {
+				go func() { _ = owner.ws.Close() }()
+			}
+			return old, true, nil
+		}
 		old.mu.Unlock()
-		if owner != nil && !owner.gone.Load() {
-			return nil, errors.New("this stream is already live")
+		if alive {
+			return nil, false, errors.New("this stream is already live")
 		}
 		go s.endRoom(old, nil)
 	} else if len(s.rooms) >= s.cfg.maxRooms {
-		return nil, errors.New("too many streams on this server")
+		return nil, false, errors.New("too many streams on this server")
 	}
-	rm := &room{name: name, subs: map[*subscriber]bool{}, pubConn: c, keyAt: map[webrtc.SSRC]time.Time{}, stop: make(chan struct{})}
+	rm := &room{name: name, subs: map[*subscriber]bool{}, pubConn: c, dev: dev, keyAt: map[webrtc.SSRC]time.Time{}, stop: make(chan struct{})}
 	s.rooms[name] = rm
-	return rm, nil
+	return rm, false, nil
+}
+
+// pubGrace: how long a room waits for a streamer whose connection dropped (a var for the tests).
+var pubGrace = 20 * time.Second
+
+// closeBackSoon: the close code an app sends when it drops a stream connection to make a new one at once (a
+// network change): the server waits for it as for a connection lost without a close frame.
+const closeBackSoon = 4000
+
+// backSoon: a stream connection that ended this way may come back (lost, not closed on purpose).
+func backSoon(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		return ce.Code == websocket.CloseAbnormalClosure || ce.Code == closeBackSoon
+	}
+	return true // a reset, a timeout: no close frame came
+}
+
+// losePublisher: pc's connection dropped. The room, its live entry and its viewers wait pubGrace for the streamer
+// to come back (openRoom); then it ends. Call rooms end at once. [hangUp]: close the streamer's socket too, so its
+// app hears it (a failed PeerConnection while the socket still works); not for a PeerConnection the app closed,
+// whose close frame (a stop on purpose, endPublisher) may still be on its way.
+func (s *server) losePublisher(rm *room, pc *webrtc.PeerConnection, hangUp bool) {
+	if isCallRoom(rm.name) || pubGrace <= 0 {
+		s.endRoom(rm, pc)
+		return
+	}
+	rm.mu.Lock()
+	if rm.publisher != pc || rm.ended {
+		rm.mu.Unlock()
+		return
+	}
+	rm.publisher = nil
+	rm.lost = true
+	rm.lostGen++
+	gen := rm.lostGen
+	rm.ssrcs = nil
+	pub := rm.pubConn
+	rm.mu.Unlock()
+	log.Printf("[%s] streamer lost: the stream waits %s for it", rm.name, pubGrace)
+	go func() { _ = pc.Close() }()
+	if hangUp && pub != nil && pub.ws != nil {
+		go func() { _ = pub.ws.Close() }() // the app hears it at once (its PeerConnection may have failed alone)
+	}
+	time.AfterFunc(pubGrace, func() {
+		rm.mu.Lock()
+		still := rm.lost && rm.lostGen == gen && !rm.ended
+		rm.mu.Unlock()
+		if still {
+			log.Printf("[%s] the streamer didn't come back", rm.name)
+			s.endRoom(rm, nil)
+		}
+	})
+}
+
+// endPublisher: c (publishing pc) ended its stream on purpose; a room already waiting for it ends too.
+func (s *server) endPublisher(rm *room, pc *webrtc.PeerConnection, c *conn) {
+	rm.mu.Lock()
+	mine := rm.publisher == pc || (rm.lost && rm.pubConn == c)
+	rm.mu.Unlock()
+	if mine {
+		s.endRoom(rm, nil)
+	}
 }
 
 // endRoom closes a room when its publisher leaves ([only]: only if that's still its publisher).
@@ -368,6 +483,7 @@ func (s *server) endRoom(rm *room, only *webrtc.PeerConnection) {
 	subs := rm.subs
 	rm.subs = map[*subscriber]bool{}
 	rm.ended = true
+	rm.lost = false
 	pub := rm.publisher
 	rm.publisher = nil
 	rm.tracks = nil
@@ -466,55 +582,74 @@ func (s *server) publish(rm *room, c *conn, offer string) (*webrtc.PeerConnectio
 	}
 	pc.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		if remote.RID() != "" && remote.Kind() == webrtc.RTPCodecTypeVideo {
-			rm.readLayer(remote)
+			rm.readLayer(remote, pc)
 			return
 		}
-		local, err := webrtc.NewTrackLocalStaticRTP(remote.Codec().RTPCodecCapability, remote.ID(), "spectre")
-		if err != nil {
-			log.Printf("[%s] track: %v", rm.name, err)
-			return
-		}
+		codec := remote.Codec().RTPCodecCapability
 		rm.mu.Lock()
-		if len(rm.tracks) >= maxStreamTracks {
-			rm.mu.Unlock()
-			return
+		// A streamer coming back feeds the track its viewers already have
+		f := rm.claimFeed(remote.Kind(), codec, pc)
+		var subs []*subscriber
+		if f == nil {
+			if len(rm.tracks) >= maxStreamTracks {
+				rm.mu.Unlock()
+				return
+			}
+			local, err := webrtc.NewTrackLocalStaticRTP(codec, remote.ID(), "spectre")
+			if err != nil {
+				rm.mu.Unlock()
+				log.Printf("[%s] track: %v", rm.name, err)
+				return
+			}
+			f = &feed{local: local, kind: remote.Kind(), codec: codec}
+			f.owner.Store(pc)
+			rm.feeds = append(rm.feeds, f)
+			rm.tracks = append(rm.tracks, local)
+			subs = make([]*subscriber, 0, len(rm.subs))
+			for sub := range rm.subs {
+				subs = append(subs, sub)
+			}
 		}
-		rm.tracks = append(rm.tracks, local)
 		if remote.Kind() == webrtc.RTPCodecTypeVideo {
 			rm.ssrcs = append(rm.ssrcs, remote.SSRC())
 		}
-		subs := make([]*subscriber, 0, len(rm.subs))
-		for sub := range rm.subs {
-			subs = append(subs, sub)
-		}
 		rm.mu.Unlock()
-		log.Printf("[%s] %s track %s", rm.name, remote.Kind(), remote.Codec().MimeType)
+		log.Printf("[%s] %s track %s", rm.name, remote.Kind(), codec.MimeType)
 		for _, sub := range subs {
 			// Like the tracks a viewer gets when joining: its key frame requests go on to the streamer
-			if sender, err := sub.pc.AddTrack(local); err == nil {
+			if sender, err := sub.pc.AddTrack(f.local); err == nil {
 				go rm.forwardRTCP(sub, sender)
 				go rm.offerTo(sub) // a viewer that's slow to take it doesn't hold up the stream
 			}
 		}
-		buf := make([]byte, 1500)
 		var lastErr time.Time
 		for {
-			n, _, err := remote.Read(buf)
+			p, _, err := remote.ReadRTP()
 			if err != nil {
 				return
 			}
-			rm.bytes.Add(int64(n))
-			statStreamIn.Add(int64(n))
+			n := int64(p.MarshalSize())
+			rm.bytes.Add(n)
+			statStreamIn.Add(n)
+			if f.owner.Load() != pc {
+				return // a newer connection of the streamer feeds it now
+			}
 			// One viewer's error isn't everyone's: keep forwarding
-			if _, err := local.Write(buf[:n]); err != nil && !errors.Is(err, io.ErrClosedPipe) && time.Since(lastErr) > 10*time.Second {
+			if err := f.write(pc, p); err != nil && !errors.Is(err, io.ErrClosedPipe) && time.Since(lastErr) > 10*time.Second {
 				lastErr = time.Now()
 				log.Printf("[%s] forward: %v", rm.name, err)
 			}
 		}
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
-		if st == webrtc.PeerConnectionStateFailed || st == webrtc.PeerConnectionStateClosed {
-			s.endRoom(rm, pc)
+		switch st {
+		case webrtc.PeerConnectionStateFailed:
+			s.losePublisher(rm, pc, true) // the network: it may come back
+		case webrtc.PeerConnectionStateClosed:
+			// The app closed it (DTLS close_notify): a stop on purpose ends the room when its close frame comes; an
+			// app that went away without one comes back or the grace ends it (our own Close of a detached
+			// publisher changes nothing)
+			s.losePublisher(rm, pc, false)
 		}
 	})
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}); err != nil {
@@ -531,6 +666,11 @@ func (s *server) publish(rm *room, c *conn, offer string) (*webrtc.PeerConnectio
 		return nil, err
 	}
 	rm.mu.Lock()
+	if rm.ended {
+		rm.mu.Unlock()
+		_ = pc.Close()
+		return nil, errors.New("the stream ended")
+	}
 	rm.publisher = pc
 	rm.pubConn = c
 	rm.mu.Unlock()
@@ -588,6 +728,10 @@ func (s *server) subscribe(rm *room, c *conn, uid, dev string) (*subscriber, err
 		}
 		if st == webrtc.PeerConnectionStateFailed || st == webrtc.PeerConnectionStateClosed {
 			rm.removeSub(sub)
+		}
+		if st == webrtc.PeerConnectionStateFailed {
+			// Its socket goes too: the app watches again on a new one instead of waiting on a dead connection
+			go func() { _ = c.ws.Close() }()
 		}
 	})
 	if subscribeGap != nil {
@@ -819,7 +963,7 @@ func (rm *room) layerOf(rid string) *layer {
 
 // readLayer takes one layer of a simulcast streamer: the first one makes the room layered (every viewer gets its
 // own switched track), then its packets go to each viewer's switcher.
-func (rm *room) readLayer(remote *webrtc.TrackRemote) {
+func (rm *room) readLayer(remote *webrtc.TrackRemote, pc *webrtc.PeerConnection) {
 	rid := remote.RID()
 	rm.mu.Lock()
 	if rm.ended {
@@ -835,14 +979,30 @@ func (rm *room) readLayer(remote *webrtc.TrackRemote) {
 		rm.sim = sim
 	}
 	sim.mu.Lock()
-	if len(sim.layers) >= maxStreamTracks {
+	if sim.layers[rid] == nil && len(sim.layers) >= maxStreamTracks {
 		sim.mu.Unlock()
 		rm.mu.Unlock()
 		return
 	}
+	if !first && !strings.EqualFold(sim.codec.MimeType, remote.Codec().MimeType) {
+		// A streamer that came back with another codec: its viewers' tracks can't take it
+		sim.mu.Unlock()
+		rm.mu.Unlock()
+		log.Printf("[%s] layer %q in %s, the room's picture is %s: not forwarded", rm.name, rid, remote.Codec().MimeType, sim.codec.MimeType)
+		return
+	}
+	// The first layer of a streamer that came back: every viewer joins its layer again at a key frame, the
+	// numbers carried on
+	back := !first && rm.simOwner != pc
+	rm.simOwner = pc
 	l := &layer{rid: rid, ssrc: remote.SSRC()}
 	l.last.Store(time.Now().UnixNano())
 	sim.layers[rid] = l
+	if back {
+		for _, sw := range sim.viewers {
+			sw.resume()
+		}
+	}
 	sim.mu.Unlock()
 	rm.ssrcs = append(rm.ssrcs, remote.SSRC())
 	subs := make([]*subscriber, 0, len(rm.subs))
@@ -876,6 +1036,10 @@ func (rm *room) readLayer(remote *webrtc.TrackRemote) {
 		statStreamIn.Add(int64(len(p.Payload) + 12))
 		l.last.Store(now.UnixNano())
 		sim.mu.RLock()
+		if sim.layers[rid] != l {
+			sim.mu.RUnlock()
+			return // the streamer's newer connection sends this layer now
+		}
 		views := make([]*subscriber, 0, len(sim.viewers))
 		for sub := range sim.viewers {
 			views = append(views, sub)
@@ -1092,6 +1256,65 @@ func (rm *room) removeSub(sub *subscriber) {
 			rm.onViewers()
 		}
 	}
+}
+
+// A plain track of a room (the sound, or a picture without simulcast) and the publisher feeding it. A streamer that
+// comes back feeds the same track: its sequence numbers go on from the last ones sent and its timestamps from the
+// time that passed, so a viewer sees one stream with a gap, never a new one.
+type feed struct {
+	local *webrtc.TrackLocalStaticRTP
+	kind  webrtc.RTPCodecType
+	codec webrtc.RTPCodecCapability
+	owner atomic.Pointer[webrtc.PeerConnection]
+
+	mu      sync.Mutex
+	src     *webrtc.PeerConnection // whose numbers the offsets are for
+	started bool
+	lastSeq uint16
+	lastTS  uint32
+	lastAt  time.Time
+	seqOff  uint16
+	tsOff   uint32
+}
+
+// claimFeed gives pc a track of that kind and codec whose publisher is gone (nil: none); rm.mu held.
+func (rm *room) claimFeed(kind webrtc.RTPCodecType, codec webrtc.RTPCodecCapability, pc *webrtc.PeerConnection) *feed {
+	for _, f := range rm.feeds {
+		if f.kind != kind || !strings.EqualFold(f.codec.MimeType, codec.MimeType) || f.codec.ClockRate != codec.ClockRate || f.codec.Channels != codec.Channels {
+			continue
+		}
+		if o := f.owner.Load(); o != pc && o != rm.publisher {
+			f.owner.Store(pc)
+			return f
+		}
+	}
+	return nil
+}
+
+// write sends src's packet on, renumbered when src isn't the publisher the track had.
+func (f *feed) write(src *webrtc.PeerConnection, p *rtp.Packet) error {
+	f.mu.Lock()
+	now := time.Now()
+	if f.src != src {
+		if f.started {
+			gap := uint32(now.Sub(f.lastAt).Seconds() * float64(f.codec.ClockRate))
+			f.seqOff = f.lastSeq + 1 - p.SequenceNumber
+			f.tsOff = f.lastTS + max(gap, 1) - p.Timestamp
+		}
+		f.src = src
+	}
+	p.SequenceNumber += f.seqOff
+	p.Timestamp += f.tsOff
+	if !f.started || int16(p.SequenceNumber-f.lastSeq) > 0 {
+		f.lastSeq = p.SequenceNumber
+	}
+	if !f.started || int32(p.Timestamp-f.lastTS) > 0 {
+		f.lastTS = p.Timestamp
+	}
+	f.lastAt = now
+	f.started = true
+	f.mu.Unlock()
+	return f.local.WriteRTP(p)
 }
 
 // Limits on the streams' signalling: messages a second (and a burst), tracks a stream may have.

@@ -1477,6 +1477,29 @@ func (h *hub) setLive(room, uid, title, dev string, comm int64, on bool) {
 	h.toComm(ls.Comm, map[string]any{"t": "live", "on": false, "s": liveStream{Room: room}})
 }
 
+// keepLive: a stream whose streamer came back on a new connection (streams.go): its entry stays as it was (since,
+// channel), with the new connection's title and device; the community hears of it only when the title changed.
+// An entry that isn't the person's SFU stream any more (it went peer to peer meanwhile) is made again.
+func (h *hub) keepLive(room, uid, title, dev string, comm int64) {
+	h.mu.Lock()
+	ls, ok := h.live[room]
+	if !ok || ls.Mode == "p2p" || ls.UID != uid {
+		h.mu.Unlock()
+		h.setLive(room, uid, title, dev, comm, true)
+		return
+	}
+	changed := ls.Title != title
+	ls.Title = title
+	if dev != "" && h.devOnline(uid, dev) {
+		ls.Dev = dev
+	}
+	h.live[room] = ls
+	if changed {
+		h.toComm(ls.Comm, map[string]any{"t": "live", "on": true, "s": ls})
+	}
+	h.mu.Unlock()
+}
+
 // devOnline: uid has a session from device dev now; h.mu held.
 func (h *hub) devOnline(uid, dev string) bool {
 	for _, o := range h.sessions {

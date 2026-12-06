@@ -137,6 +137,8 @@ type switcher struct {
 	frameDelta uint32 // RTP ticks between frames (90 kHz), learned; 3000 = 30 fps
 	switches   int
 	wantAt     time.Time // when [want] was set (a switch whose key frame doesn't come is given up, autoTick)
+	lastAt     time.Time // when the last packet went out
+	resuming   bool      // the streamer came back: the next switch's timestamps follow the time that passed
 	// What the viewer's own link lost, apart from what the streamer's upload did: the numbers sent lately (a NACK
 	// for one never sent is a packet the server never had), and the numbers skipped since the last tick
 	sentLog [1024]uint32 // seq+1 at seq%1024 (0: none)
@@ -177,6 +179,19 @@ func newSwitcher(track *webrtc.TrackLocalStaticRTP, mime string) *switcher {
 	return &switcher{track: track, mime: mime, frameDelta: 3000}
 }
 
+// resume: the streamer came back on a new connection (streams.go openRoom): the viewer joins the layer it wants at
+// that layer's next key frame, like a switch, its timestamps moved on by the time that passed.
+func (w *switcher) resume() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.want == "" {
+		w.want = w.cur
+	}
+	w.cur = ""
+	w.resuming = w.started
+	w.wantAt = time.Now()
+}
+
 // choose sets the layer wanted; true when a switch is pending (a key frame of that layer is needed).
 func (w *switcher) choose(rid string) bool {
 	w.mu.Lock()
@@ -203,8 +218,15 @@ func (w *switcher) push(rid string, p *rtp.Packet) bool {
 	switched := false
 	if w.want != w.cur && rid == w.want && isKeyFrame(w.mime, p.Payload) {
 		if w.started {
+			delta := w.frameDelta
+			if w.resuming {
+				if g := uint32(time.Since(w.lastAt).Seconds() * 90000); g > delta {
+					delta = g
+				}
+				w.resuming = false
+			}
 			w.seqOff = w.lastSeq + 1 - p.SequenceNumber
-			w.tsOff = w.lastTS + w.frameDelta - p.Timestamp
+			w.tsOff = w.lastTS + delta - p.Timestamp
 		}
 		w.cur = w.want
 		w.lastInTS = p.Timestamp
@@ -237,6 +259,7 @@ func (w *switcher) push(rid string, p *rtp.Packet) bool {
 		w.lastTS = p.Timestamp
 	}
 	w.started = true
+	w.lastAt = time.Now()
 	// The streamer's header extensions (its mid and rid) mean nothing to the viewer; the viewer's own are added on
 	// the way out
 	p.Header.Extension = false

@@ -220,7 +220,7 @@ func TestP2PLimits(t *testing.T) {
 		t.Fatal(e)
 	}
 	// Nor a third through the SFU
-	if _, err := s.openRoom(room+":sfu", ana.uid, nil); err == nil {
+	if _, _, err := s.openRoom(room+":sfu", ana.uid, "", nil); err == nil {
 		t.Fatal("a third stream through the SFU")
 	}
 	// Changing the title keeps the stream (no second one)
