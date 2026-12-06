@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -144,6 +145,9 @@ type server struct {
 	calls   *callHub    // private calls (calls.go)
 	// testSpaces lets tests open bus spaces besides mainSpace (nil in production)
 	testSpaces func(name string) bool
+
+	// A test's own streamer grace (streams.go streamerGrace); 0: pubGrace.
+	graceTest atomic.Int64
 }
 
 func env(name, def string) string {

@@ -407,8 +407,17 @@ func (s *server) openRoom(name, uid, dev string, c *conn) (*room, bool, error) {
 	return rm, false, nil
 }
 
-// pubGrace: how long a room waits for a streamer whose connection dropped (a var for the tests).
-var pubGrace = 20 * time.Second
+// pubGrace: how long a room waits for a streamer whose connection dropped.
+const pubGrace = 20 * time.Second
+
+// streamerGrace is the server's wait for a lost streamer: pubGrace, or a test's own (s.graceTest, nanoseconds; set
+// atomically so a server's WebRTC callbacks never race a test that changes it).
+func (s *server) streamerGrace() time.Duration {
+	if d := s.graceTest.Load(); d != 0 {
+		return time.Duration(d)
+	}
+	return pubGrace
+}
 
 // closeBackSoon: the close code an app sends when it drops a stream connection to make a new one at once (a
 // network change): the server waits for it as for a connection lost without a close frame.
@@ -431,7 +440,8 @@ func backSoon(err error) bool {
 // app hears it (a failed PeerConnection while the socket still works); not for a PeerConnection the app closed,
 // whose close frame (a stop on purpose, endPublisher) may still be on its way.
 func (s *server) losePublisher(rm *room, pc *webrtc.PeerConnection, hangUp bool) {
-	if isCallRoom(rm.name) || pubGrace <= 0 {
+	grace := s.streamerGrace()
+	if isCallRoom(rm.name) || grace <= 0 {
 		s.endRoom(rm, pc)
 		return
 	}
@@ -447,12 +457,12 @@ func (s *server) losePublisher(rm *room, pc *webrtc.PeerConnection, hangUp bool)
 	rm.ssrcs = nil
 	pub := rm.pubConn
 	rm.mu.Unlock()
-	log.Printf("[%s] streamer lost: the stream waits %s for it", rm.name, pubGrace)
+	log.Printf("[%s] streamer lost: the stream waits %s for it", rm.name, grace)
 	go func() { _ = pc.Close() }()
 	if hangUp && pub != nil && pub.ws != nil {
 		go func() { _ = pub.ws.Close() }() // the app hears it at once (its PeerConnection may have failed alone)
 	}
-	time.AfterFunc(pubGrace, func() {
+	time.AfterFunc(grace, func() {
 		rm.mu.Lock()
 		still := rm.lost && rm.lostGen == gen && !rm.ended
 		rm.mu.Unlock()

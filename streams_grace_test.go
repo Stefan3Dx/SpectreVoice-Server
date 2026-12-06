@@ -138,10 +138,8 @@ func graceSetup(t *testing.T) (*server, *httptest.Server, string, string, string
 }
 
 func TestStreamerDropWaitsAndComesBack(t *testing.T) {
-	old := pubGrace
-	pubGrace = 5 * time.Second
-	defer func() { pubGrace = old }()
 	s, ts, alice, pubURL, viewURL := graceSetup(t)
+	s.graceTest.Store(int64(5 * time.Second))
 	room := alice
 	pub := startGracePub(t, pubURL, room, "pc1")
 	waitTracks(t, s, room)
@@ -204,10 +202,8 @@ func TestStreamerDropWaitsAndComesBack(t *testing.T) {
 }
 
 func TestStreamerDropEndsAfterTheGrace(t *testing.T) {
-	old := pubGrace
-	pubGrace = 600 * time.Millisecond
-	defer func() { pubGrace = old }()
 	s, _, alice, pubURL, viewURL := graceSetup(t)
+	s.graceTest.Store(int64(600 * time.Millisecond))
 	pub := startGracePub(t, pubURL, alice, "pc1")
 	waitTracks(t, s, alice)
 	v := startGraceViewer(t, viewURL, alice)
