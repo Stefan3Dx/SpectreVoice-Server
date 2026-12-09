@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"net/url"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -157,6 +160,120 @@ func TestOwnerGivesLei(t *testing.T) {
 	}
 }
 
+// The owner gives Lei to their own purse (and takes some back), within the same bounds, logged; nobody else mints
+// Lei for themselves: not a member, not an administrator, not a give_lei role's holder, not through a gift.
+func TestOwnerGivesLeiToSelf(t *testing.T) {
+	ownerKey, own := ownerKeyCfg(t)
+	s, hs := newTestServer(t, func(c *config) { own(c); c.leiMax = 5000; c.leiLegacy = false })
+	ana, _ := dialV(t, hs, ownerKey, "Ana", "")
+	bob, _ := dialV(t, hs, newKey(t), "Bob", "")
+	cara, _ := dialV(t, hs, newKey(t), "Cara", "")
+
+	// The owner: +2500 on a new purse (1000) is 3500; told like anyone given Lei; then -500 is 3000
+	ana.send(map[string]any{"t": "lei-give", "uid": ana.uid, "amount": 2500, "reason": "for the  games"})
+	if d := ana.wait(isDone("lei-give")); d["uid"] != ana.uid || d["balance"].(float64) != 3500 {
+		t.Fatal(d)
+	}
+	if g := ana.wait(isT("lei-gift")); g["amount"].(float64) != 2500 || g["by"] != ana.uid || g["reason"] != "for the games" {
+		t.Fatal(g)
+	}
+	ana.send(map[string]any{"t": "lei-give", "uid": ana.uid, "amount": -500})
+	if d := ana.wait(isDone("lei-give")); d["balance"].(float64) != 3000 {
+		t.Fatal(d)
+	}
+	// The same bounds as for anyone
+	for _, a := range []any{0.0, 5001.0, -5001.0, 2.5} {
+		ana.send(map[string]any{"t": "lei-give", "uid": ana.uid, "amount": a})
+		if e := ana.wait(isErrOp("lei-give")); e["why"] != "bad" {
+			t.Fatal(a, e)
+		}
+	}
+	// Logged, as every grant
+	ana.send(map[string]any{"t": "lei-log"})
+	items := ana.wait(isT("lei-log"))["items"].([]any)
+	if len(items) != 2 || items[1].(map[string]any)["to"] != ana.uid || items[1].(map[string]any)["by"] != ana.uid || items[1].(map[string]any)["amount"].(float64) != 2500 {
+		t.Fatal(items)
+	}
+
+	// A member: neither to themselves nor to anyone
+	for _, to := range []string{bob.uid, ana.uid} {
+		bob.send(map[string]any{"t": "lei-give", "uid": to, "amount": 100})
+		if e := bob.wait(isErrOp("lei-give")); e["why"] != "role" {
+			t.Fatal(to, e)
+		}
+	}
+	// An administrator (staff): no give_lei, so neither
+	if err := s.store.setRole(cara.uid, roleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	cara.ws.Close()
+	cara, _ = dialV(t, hs, cara.key, "Cara", "")
+	for _, to := range []string{cara.uid, bob.uid} {
+		cara.send(map[string]any{"t": "lei-give", "uid": to, "amount": 100})
+		if e := cara.wait(isErrOp("lei-give")); e["why"] != "role" {
+			t.Fatal(to, e)
+		}
+	}
+	// A give_lei role the owner gave Bob: to others yes, to himself no
+	ana.send(map[string]any{"t": "role-save", "name": "Banker", "pos": 5, "perms": []string{"give_lei"}})
+	r := ana.wait(func(m map[string]any) bool { return m["t"] == "roles" })
+	var bid float64
+	for _, x := range r["items"].([]any) {
+		if x.(map[string]any)["name"] == "Banker" {
+			bid = x.(map[string]any)["id"].(float64)
+		}
+	}
+	ana.send(map[string]any{"t": "member-roles", "uid": bob.uid, "roles": []any{bid}})
+	bob.wait(func(m map[string]any) bool { return m["t"] == "role" && hasPerm(m, "give_lei") })
+	for _, a := range []float64{100, -100} {
+		bob.send(map[string]any{"t": "lei-give", "uid": bob.uid, "amount": a})
+		if e := bob.wait(isErrOp("lei-give")); e["why"] != "self" {
+			t.Fatal(a, e)
+		}
+	}
+	bob.send(map[string]any{"t": "lei-give", "uid": cara.uid, "amount": 7})
+	if d := bob.wait(isDone("lei-give")); d["balance"].(float64) != 1007 {
+		t.Fatal(d)
+	}
+
+	// The bus: a gift to oneself is refused, an app's own add too (SV_LEI_LEGACY=0); Bob's purse never moved
+	u := "ws" + strings.TrimPrefix(hs.URL, "http") + "/bus?space=" + mainSpace + "&token=" + url.QueryEscape(s.makeToken(bob.uid))
+	bus, _, err := websocket.DefaultDialer.Dial(u, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bus.Close()
+	var st map[string]any
+	if bus.ReadJSON(&st) != nil || st["t"] != "state" {
+		t.Fatal(st)
+	}
+	for _, m := range []map[string]any{
+		{"t": "lei", "op": "send", "to": bob.uid, "n": 100.0, "ref": "r1"},
+		{"t": "add", "kind": "lei", "id": bob.uid, "d": 300.0, "start": 1000.0, "ref": "r2"},
+	} {
+		_ = bus.WriteJSON(m)
+		for {
+			var got map[string]any
+			if err := bus.ReadJSON(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got["t"] == "put" && got["kind"] == "lei" && got["id"] == bob.uid {
+				t.Fatal("Bob's purse moved", got)
+			}
+			if got["t"] == "error" && got["ref"] == m["ref"] {
+				break
+			}
+		}
+	}
+	s.bus.mu.Lock()
+	sp, _ := s.bus.load(mainSpace)
+	v, _ := sp.purseOf(bob.uid)
+	s.bus.mu.Unlock()
+	if v != leiStart { // never written: a new purse's start
+		t.Fatal("Bob minted", v)
+	}
+}
+
 // The day's bonus is the server's: once a day, a day within the server's.
 func TestLeiDaily(t *testing.T) {
 	bt := newBusTest(t, nil, nil)
@@ -236,5 +353,55 @@ func TestLeiSend(t *testing.T) {
 		if m["t"] == "lei" {
 			t.Fatal("relayed", m)
 		}
+	}
+}
+
+// TestWebLeiGrantE2E: the owner's grants in the browser (web/e2e/lei.js): from a member's card and the owner's own
+// row; a member sees no form. SV_WEB_E2E=1 go test -run TestWebLeiGrantE2E -v . (SV_SHOTS=<dir> for screenshots)
+func TestWebLeiGrantE2E(t *testing.T) {
+	if os.Getenv("SV_WEB_E2E") != "1" {
+		t.Skip("set SV_WEB_E2E=1 (needs node, playwright and its Chromium)")
+	}
+	s, hs := newTestServer(t, nil)
+	args := []string{"web/e2e/lei.js", hs.URL}
+	if d := os.Getenv("SV_SHOTS"); d != "" {
+		args = append(args, d)
+	}
+	cmd := exec.Command("node", args...)
+	cmd.Stderr = &testWriter{t}
+	in, _ := cmd.StdinPipe()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	sc := bufio.NewScanner(out)
+	ok, owner := false, ""
+	for sc.Scan() {
+		line := sc.Text()
+		t.Log("lei e2e:", line)
+		switch {
+		case strings.HasPrefix(line, "UID "):
+			// the browser's identity becomes the server's owner (as SV_OWNERS would make it)
+			owner = strings.TrimPrefix(line, "UID ")
+			if err := s.store.setRole(owner, roleOwner); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = in.Write([]byte("GO\n"))
+		case line == "OK":
+			ok = true
+			_ = in.Close() // nothing more to say: the script ends
+		}
+	}
+	_ = in.Close()
+	if err := cmd.Wait(); err != nil || !ok {
+		t.Fatalf("lei e2e: %v (ok %v)", err, ok)
+	}
+	items := s.store.leiLog(10)
+	if len(items) != 2 || items[1].Amount != 250 || items[1].Reason != "won the quiz" || items[1].By != owner ||
+		items[0].Amount != 1000 || items[0].To != owner {
+		t.Fatalf("the log: %+v", items)
 	}
 }

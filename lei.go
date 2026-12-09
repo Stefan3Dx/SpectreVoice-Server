@@ -6,11 +6,13 @@ package main
 //
 //   - the owner's grants: the server's owner, and those the owner gave "give_lei" (being an administrator doesn't
 //     include it), add Lei to anyone's purse or take some away, with a reason (below; on the hub's connection);
+//     the owner's own purse too, but a give_lei role never its holder's own (refused "self": no minting for oneself);
 //   - the daily bonus and gifts between people (bus "lei", below), the shop ("buy", shop.go);
 //   - the game tables' pots (pots.go) and the games the server deals (house.go).
 //
 //	<- {"t":"lei-give","uid","amount":±N,"reason"?}   -> {"t":"done","op":"lei-give","uid","amount","balance"}
 //	                                                     the recipient's apps: {"t":"lei-gift","amount","by","byName","reason","balance"}
+//	                                                  or {"t":"error","op":"lei-give","why":"role|self|gone|bad|rate|full|server"}
 //	<- {"t":"lei-log"}   (give_lei, administrator)   -> {"t":"lei-log","items":[{at,by,byName,to,toName,amount,reason,balance}]}
 //
 //	bus <- {"t":"lei","op":"daily","day":"YYYY-MM-DD","name"}   the day's bonus (max(100, 100-v)), once a day: "day"
@@ -225,14 +227,20 @@ func (s *server) leiOp(ss *session, t string, m map[string]any) bool {
 func (s *server) leiGive(ss *session, m map[string]any) {
 	const t = "lei-give"
 	h := s.hub
+	uid := str(m, "uid")
 	h.mu.Lock()
 	ok := !ss.bot && h.may(ss, pGiveLei)
+	owner := h.isOwner(ss.comm, ss.uid)
 	h.mu.Unlock()
 	if !ok {
 		ss.refuse(t, "role", "only the server's owner, or whom the owner lets")
 		return
 	}
-	uid := str(m, "uid")
+	if uid == ss.uid && !owner {
+		// a give_lei role moves other people's purses, never its holder's own: only the owner gives to themselves
+		ss.refuse(t, "self", "only the server's owner gives Lei to themselves")
+		return
+	}
 	amount := i64(m, "amount")
 	if f, isF := m["amount"].(float64); isF && f != float64(int64(f)) {
 		amount = 0 // whole Lei only

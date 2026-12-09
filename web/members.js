@@ -4,8 +4,8 @@
 // Each section folds; a person's card has "Message" (a private chat, offline people get it when they come back) and
 // Block / Unblock. People one blocked aren't listed (the server leaves them out; the online ones here too).
 
-import { $, S, el, send, on, store } from './core.js';
-import { t } from './i18n.js';
+import { $, S, el, send, on, store, toast } from './core.js';
+import { t, errText } from './i18n.js';
 import { avatar } from './avatar.js';
 import { openDm, isBlocked, setBlocked } from './dm.js';
 
@@ -117,7 +117,8 @@ function row(p) {
   const r = el('div', { class: 'mem big drow' + (p.online ? '' : ' offline'), dataset: { uid: p.uid } }, av,
     el('span', { class: 'mtext' }, name, sub ? el('span', { class: 'msub', text: sub }) : null),
     p.bot ? el('span', { class: 'flags' }, el('span', { class: 'f-emo', title: t('bot'), text: '🤖' })) : null);
-  if (p.uid !== S.uid && !p.bot) r.onclick = (ev) => card(p, ev);
+  // One's own row: only for the server's owner, whose card gives Lei to their own purse
+  if ((p.uid !== S.uid && !p.bot) || (p.uid === S.uid && mayGrant() && isOwner())) r.onclick = (ev) => card(p, ev);
   return r;
 }
 
@@ -156,20 +157,69 @@ function render() {
   list.scrollTop = top;
 }
 
-// A person's card from the list: write to them (online or not), block or unblock
+// The owner's grants (lei.go "lei-give"): the server's owner, or a role the owner gave give_lei (administrator
+// doesn't include it, so not `may`); only the owner to their own purse (the server refuses the rest: "self").
+const mayGrant = () => S.perms.has('give_lei');
+const isOwner = () => [...S.members.values()].some((m) => m.sid === S.sid && m.role === 'owner');
+const LEI_MAX = 100000; // SV_LEI_MAX's default; a lower limit is refused by the server in words
+const leiErr = (m) => { const k = { bad: 'errLeiBad', gone: 'errLeiGone', self: 'errLeiSelf' }[m.why]; return k ? t(k) : errText(m); };
+let grantPending = null;
+
+// The grant form inside a person's card: how many, give or take away, why; the answer is a toast (done) or the
+// card's red line (refused)
+function grantForm(p, pop) {
+  const self = p.uid === S.uid;
+  const amount = el('input', { id: 'leiAmount', type: 'number', min: 1, max: LEI_MAX, step: 1, placeholder: t('leiGrantAmount'), class: 'small' });
+  const reason = el('input', { id: 'leiReason', type: 'text', maxLength: 200, placeholder: t(self ? 'leiGrantReasonSelf' : 'leiGrantReason'), class: 'small' });
+  const err = el('p', { id: 'leiErr', class: 'small err hidden' });
+  const go = (sign) => {
+    const n = Number(amount.value);
+    if (!Number.isInteger(n) || n < 1 || n > LEI_MAX) { err.textContent = t('errLeiBad'); err.classList.remove('hidden'); return; }
+    err.classList.add('hidden');
+    grantPending = { uid: p.uid, err };
+    send({ t: 'lei-give', uid: p.uid, amount: sign * n, reason: reason.value.trim().slice(0, 200) });
+  };
+  pop.append(el('div', { class: 'leigrant' },
+    el('p', { class: 'small', text: t(self ? 'leiGrantSelfTitle' : 'leiGrantTitle', { name: p.name }) }),
+    amount, reason,
+    el('div', { class: 'row' },
+      el('button', { type: 'button', class: 'small primary', id: 'leiGive', text: t('leiGive'), onclick: () => go(1) }),
+      el('button', { type: 'button', class: 'small danger', id: 'leiTake', text: t('leiTake'), onclick: () => go(-1) })),
+    el('p', { class: 'muted small', text: t('leiGrantNote') }), err));
+}
+on('done', (m) => {
+  if (m.op !== 'lei-give') return;
+  const who = m.uid === S.uid ? t('leiYou') : ([...S.members.values()].find((x) => x.uid === m.uid)?.name || M.offline.find((x) => x.uid === m.uid)?.name || m.uid.slice(0, 8));
+  toast(t('leiGrantDone', { who, amount: (m.amount > 0 ? '+' : '') + m.amount, balance: m.balance }));
+  grantPending = null;
+  $('volPop').classList.add('hidden');
+});
+on('error', (m) => {
+  if (m.op !== 'lei-give') return;
+  m.handled = true;
+  const p = grantPending;
+  grantPending = null;
+  if (p?.err?.isConnected && !$('volPop').classList.contains('hidden')) { p.err.textContent = leiErr(m); p.err.classList.remove('hidden'); } else toast(leiErr(m), true);
+});
+
+// A person's card from the list: write to them (online or not), block or unblock; the owner's grant form
 function card(p, ev) {
   const pop = $('volPop');
   pop.textContent = '';
   const blocked = isBlocked(p.uid);
+  const self = p.uid === S.uid;
   pop.append(el('div', { class: 'popname' }, avatar(p.name, p.uid, 40),
-    el('span', {}, el('span', { text: p.name }), el('span', { class: 'muted small', text: ' · ' + (p.online ? (p.away ? t('away') : t('online')) : t('offline')) }))));
-  if (!p.online) pop.append(el('p', { class: 'muted small', text: t('dmOfflineNote', { name: p.name }) }));
-  pop.append(el('div', { class: 'row' },
-    blocked ? null : el('button', { type: 'button', class: 'small primary', id: 'memMessage', text: t('dmMessage'), onclick: () => { pop.classList.add('hidden'); openDm(p.uid, p.name); } }),
-    el('button', { type: 'button', class: 'small' + (blocked ? '' : ' danger'), id: 'memBlock', text: blocked ? t('unblock') : t('block'), onclick: () => { pop.classList.add('hidden'); setBlocked(p.uid, !blocked); } })));
+    el('span', {}, el('span', { text: p.name + (self ? t('youSuffix') : '') }), el('span', { class: 'muted small', text: ' · ' + (p.online ? (p.away ? t('away') : t('online')) : t('offline')) }))));
+  if (!p.online && !self) pop.append(el('p', { class: 'muted small', text: t('dmOfflineNote', { name: p.name }) }));
+  if (!self) {
+    pop.append(el('div', { class: 'row' },
+      blocked ? null : el('button', { type: 'button', class: 'small primary', id: 'memMessage', text: t('dmMessage'), onclick: () => { pop.classList.add('hidden'); openDm(p.uid, p.name); } }),
+      el('button', { type: 'button', class: 'small' + (blocked ? '' : ' danger'), id: 'memBlock', text: blocked ? t('unblock') : t('block'), onclick: () => { pop.classList.add('hidden'); setBlocked(p.uid, !blocked); } })));
+  }
+  if (mayGrant() && !p.bot && (!self || isOwner())) grantForm(p, pop);
   const r = ev.currentTarget.getBoundingClientRect();
   pop.classList.remove('hidden');
   pop.style.left = Math.max(8, Math.min(innerWidth - 280, r.left - 270)) + 'px';
-  pop.style.top = Math.max(8, Math.min(innerHeight - 200, r.top)) + 'px';
+  pop.style.top = Math.max(8, Math.min(innerHeight - Math.max(200, pop.offsetHeight + 8), r.top)) + 'px';
   ev.stopPropagation();
 }

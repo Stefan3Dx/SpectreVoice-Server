@@ -39,3 +39,7 @@
 .msg.lock-before .text { color: var(--faint); font-style: italic; }
 .msg.lock-before .lock { color: var(--faint); }
 .msub.pstatus { color: var(--accent-text); }
+/* The owner's grant form in a person's card (members.js grantForm) */
+.leigrant { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--edge, rgba(255,255,255,.08)); }
+.leigrant input { width: 100%; box-sizing: border-box; }
+.leigrant .err { color: var(--err); margin: 0; }
