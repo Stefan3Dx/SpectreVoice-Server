@@ -41,6 +41,9 @@ const (
 	linkJoinRate   = 20.0 / 600 // per address: 20 joins in 10 minutes (a burst of 8)
 	linkJoinBurst  = 8
 	linkSessionMax = 6 // joins on one socket
+	// linkMaxRefusals: refusals one socket gets before it is closed (an honest session sees a handful at most;
+	// every message that doesn't move a session on ends in one, so this bounds what a socket costs)
+	linkMaxRefusals = 24
 )
 
 var linkTTL = 5 * time.Minute
@@ -167,7 +170,13 @@ func (s *server) handleLink(w http.ResponseWriter, r *http.Request) {
 	var mine *rendezvous   // opened by this socket
 	var joined *rendezvous // joined by this socket
 	joinsHere := 0
-	refuse := func(why string) { c.send(map[string]any{"t": "link-error", "why": why}) }
+	refused := 0
+	refuse := func(why string) {
+		if refused++; refused > linkMaxRefusals {
+			why = "rate" // the last answer: the socket closes before the next read
+		}
+		c.send(map[string]any{"t": "link-error", "why": why})
+	}
 	defer func() {
 		l.mu.Lock()
 		if mine != nil && mine.opener == c {
@@ -180,6 +189,9 @@ func (s *server) handleLink(w http.ResponseWriter, r *http.Request) {
 	}()
 	deadline := time.Now().Add(linkTTL + 30*time.Second) // a socket lives no longer than a rendezvous
 	for {
+		if refused > linkMaxRefusals {
+			return
+		}
 		_ = ws.SetReadDeadline(deadline)
 		var m struct {
 			T    string          `json:"t"`
@@ -190,6 +202,13 @@ func (s *server) handleLink(w http.ResponseWriter, r *http.Request) {
 		}
 		if ws.ReadJSON(&m) != nil {
 			return
+		}
+		// An unknown type is refused before the hub's lock (which every real rendezvous needs)
+		switch m.T {
+		case "link-open", "link-join", "link-msg", "link-close":
+		default:
+			refuse("bad")
+			continue
 		}
 		// What is relayed is one string (the apps' base64), passed on as it came
 		var payload string

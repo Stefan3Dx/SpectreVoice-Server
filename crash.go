@@ -28,7 +28,10 @@ func (s *server) handleCrash(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "sign in first", http.StatusUnauthorized)
 		return
 	}
-	if (r.Method == http.MethodPut || r.Method == http.MethodPost) && !crashLimit.allow(uid) {
+	// Per person, per address, then for the whole server (last, so what the others refuse doesn't use it up):
+	// identities are free, so the person's limit alone would let one machine push out every kept report
+	if (r.Method == http.MethodPut || r.Method == http.MethodPost) &&
+		(!crashLimit.allow(uid) || !crashIPLimit.allow(requestIP(r)) || !crashAllLimit.allow("all")) {
 		http.Error(w, "too many reports; later", http.StatusTooManyRequests)
 		return
 	}
@@ -138,8 +141,17 @@ func (s *server) handleCrash(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// crashLimit: a few reports per person an hour, so one can't push out everyone else's.
-var crashLimit = &perUID{max: 5, per: time.Hour}
+// crashLimit: a few reports per person an hour, so one can't push out everyone else's; crashIPLimit the same per
+// address, crashAllLimit for the whole server (vars: tests swap them for small ones).
+var (
+	crashLimit    = &perUID{max: 5, per: time.Hour}
+	crashIPLimit  = &perUID{max: 10, per: time.Hour}
+	crashAllLimit = &perUID{max: 100, per: time.Hour}
+)
+
+// perUIDKeys: the most keys a perUID remembers; past it, a new key is refused until old ones expire (never all
+// forgotten at once: that would give everyone their whole allowance back).
+const perUIDKeys = 10000
 
 type perUID struct {
 	mu   sync.Mutex
@@ -148,22 +160,39 @@ type perUID struct {
 	seen map[string][]time.Time
 }
 
-func (p *perUID) allow(uid string) bool {
+func (p *perUID) allow(key string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.seen == nil || len(p.seen) > 10000 {
+	if p.seen == nil {
 		p.seen = map[string][]time.Time{}
 	}
-	kept := p.seen[uid][:0]
-	for _, t := range p.seen[uid] {
-		if time.Since(t) < p.per {
-			kept = append(kept, t)
+	now := time.Now()
+	live := func(ts []time.Time) []time.Time {
+		kept := ts[:0]
+		for _, t := range ts {
+			if now.Sub(t) < p.per {
+				kept = append(kept, t)
+			}
+		}
+		return kept
+	}
+	if _, known := p.seen[key]; !known && len(p.seen) >= perUIDKeys {
+		for k, ts := range p.seen {
+			if kept := live(ts); len(kept) == 0 {
+				delete(p.seen, k)
+			} else {
+				p.seen[k] = kept
+			}
+		}
+		if len(p.seen) >= perUIDKeys {
+			return false // full of keys still counting: fail closed
 		}
 	}
+	kept := live(p.seen[key])
 	if len(kept) >= p.max {
-		p.seen[uid] = kept
+		p.seen[key] = kept
 		return false
 	}
-	p.seen[uid] = append(kept, time.Now())
+	p.seen[key] = append(kept, now)
 	return true
 }

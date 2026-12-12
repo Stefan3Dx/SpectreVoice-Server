@@ -31,6 +31,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -96,6 +97,8 @@ const (
 	busQueue       = 256      // messages waiting for a client; one that falls this far behind is let go
 	busFeedPrefix  = "_feed:"
 	busFeedKeep    = 3 * 24 * time.Hour // feed entries anyone may clear once they're this old
+	busCupPrefix   = "_cup:"            // a weekend cup's keeper mark of a day (scores/_cup:2026-11-28, pots.go "prize")
+	busCupKeep     = 3 * 24 * time.Hour // cup marks anyone may clear once their day is this far gone
 	busReadTimeout = 75 * time.Second   // pings go every 25 s: three missed pongs and the connection is gone
 )
 
@@ -195,6 +198,9 @@ type busSpace struct {
 	leiAt   map[string]time.Time
 	// house: the games the server deals, by pot id (house.go; memory only)
 	house map[string]*houseTable
+	// unload: the last one left but the space couldn't be saved; it stays in memory until saveDirty has
+	// written it, then goes (b.mu held)
+	unload bool
 }
 
 // leiBudget takes cost from uid's Lei allowance in this space; false when it's spent. Purses change by what apps
@@ -376,15 +382,25 @@ func (b *bus) leave(sp *busSpace, c *busClient) {
 	}
 	delete(b.spaces, sp.name)
 	var data []byte
+	var err error
 	if sp.dirty {
-		data, _ = json.Marshal(sp.state)
+		data, err = json.Marshal(sp.state)
 		sp.dirty = false
 	}
 	b.mu.Unlock()
-	if data != nil {
-		if err := writeFileAtomic(spaceFile(b.dir, sp.name), data, 0o644); err != nil {
-			log.Printf("bus: !!! space %q not saved: %v", sp.name, err)
+	if err == nil && data != nil {
+		err = writeFileAtomic(spaceFile(b.dir, sp.name), data, 0o644)
+	}
+	if err != nil {
+		// Not lost: kept (fileMu is still held, so nobody has read the old file meanwhile) until saveDirty
+		// manages to write it
+		log.Printf("bus: !!! space %q not saved: %v (kept in memory, trying again)", sp.name, err)
+		b.mu.Lock()
+		if b.spaces[sp.name] == nil {
+			b.spaces[sp.name] = sp
+			sp.dirty, sp.unload = true, true
 		}
+		b.mu.Unlock()
 	}
 }
 
@@ -426,18 +442,32 @@ func (b *bus) saveDirty() {
 	for _, sp := range b.spaces {
 		sp.sweepPots(now)
 		if sp.dirty {
+			data, err := json.Marshal(sp.state)
+			if err != nil {
+				// Never an empty file in place of the space: it stays dirty
+				log.Printf("bus: !!! space %q not saved: %v (trying again)", sp.name, err)
+				continue
+			}
 			sp.dirty = false
-			snaps[sp], _ = json.Marshal(sp.state)
+			snaps[sp] = data
 		}
 	}
 	b.mu.Unlock()
 	for sp, data := range snaps {
-		if err := writeFileAtomic(spaceFile(b.dir, sp.name), data, 0o644); err != nil {
+		err := writeFileAtomic(spaceFile(b.dir, sp.name), data, 0o644)
+		b.mu.Lock()
+		switch {
+		case err != nil:
 			log.Printf("bus: space %q not saved: %v (trying again)", sp.name, err)
-			b.mu.Lock()
 			sp.dirty = true
-			b.mu.Unlock()
+		case sp.unload && len(sp.clients) > 0:
+			sp.unload = false // back in use: its last one out unloads it
+		case sp.unload && !sp.dirty && b.spaces[sp.name] == sp:
+			// Kept only because leave() couldn't save it: saved now, so it goes
+			sp.unload = false
+			delete(b.spaces, sp.name)
 		}
+		b.mu.Unlock()
 	}
 }
 
@@ -562,6 +592,24 @@ func (sp *busSpace) mayChange(c *busClient, op, kind, id string) string {
 			}
 		} else if raw != nil {
 			return "owner"
+		}
+	case kind == "scores" && strings.HasPrefix(id, busCupPrefix):
+		// A cup mark is written once, by the first to claim the day (its "_by" is what the prize reads); for a
+		// day near today only, so nobody squats on the days to come. Cleared by who wrote it, or by anyone once
+		// the day is gone (the apps clear old marks) or the id isn't a day at all
+		day, err := time.Parse("2006-01-02", id[len(busCupPrefix):])
+		today, _ := time.Parse("2006-01-02", utcDay(potNow()))
+		if op == "del" {
+			old := err != nil || today.Sub(day) > busCupKeep
+			if raw != nil && !mine && !old {
+				return "owner"
+			}
+		} else if raw != nil {
+			return "owner"
+		} else if err != nil {
+			return "bad"
+		} else if d := day.Sub(today); d > 24*time.Hour || d < -24*time.Hour {
+			return "old"
 		}
 	case kind == "scores" && uidRe.MatchString(id):
 		// A person's own record: only they put or clear it whole. incr stays open to all: the tables' keepers
@@ -811,7 +859,16 @@ func (b *bus) change(sp *busSpace, c *busClient, op string, m map[string]any) {
 		}
 	}
 	stamp(next, c)
-	raw, _ := json.Marshal(next)
+	if kind == "scores" && strings.HasPrefix(id, busCupPrefix) {
+		// The apps read "by" to see whether their claim won: it is who wrote the mark, never someone else
+		next["by"] = c.uid
+	}
+	raw, err := json.Marshal(next)
+	if err != nil || len(raw) == 0 {
+		// A value JSON can't carry (a number past float64): never stored as nothing in place of the record
+		c.refuse(m, op, "bad", "a value that can't be kept")
+		return
+	}
 	if len(raw) > busMaxValue || (items[id] == nil && len(items) >= limit) || sp.size+len(raw)-len(items[id]) > busMaxSpace {
 		c.refuse(m, op, "full", "too much")
 		return
@@ -909,6 +966,18 @@ func num(v any) float64 {
 	return f
 }
 
+// busNumMax: the largest magnitude a counter or an add's value may reach (below 2^53: whole numbers stay exact,
+// and two of them added never overflow to +Inf, which JSON can't carry).
+const busNumMax = 1e15
+
+// clampNum keeps f within ±busNumMax (NaN: 0).
+func clampNum(f float64) float64 {
+	if math.IsNaN(f) {
+		return 0
+	}
+	return max(-busNumMax, min(busNumMax, f))
+}
+
 // applyAdd: {"d": delta, "start": value when new, "min": value when it drops to 0 or below, "set": {fields},
 // "once": a value of "d" field that makes it happen only once (a daily bonus)}. nil: nothing to do.
 // Lei: the most one change may move, and the most a new purse starts with (the apps' START)
@@ -933,7 +1002,7 @@ func applyAdd(cur map[string]any, m map[string]any) map[string]any {
 	if !has {
 		v = num(m["start"])
 	}
-	v += num(m["d"])
+	v = clampNum(v + num(m["d"]))
 	if v <= 0 {
 		v = num(m["min"])
 	}
@@ -974,14 +1043,14 @@ func applyIncr(cur map[string]any, m map[string]any) map[string]any {
 	if inc, ok := m["inc"].(map[string]any); ok {
 		for path, d := range inc {
 			if g, k := group(path); g != nil {
-				g[k] = num(g[k]) + num(d)
+				g[k] = clampNum(num(g[k]) + num(d))
 			}
 		}
 	}
 	if mx, ok := m["max"].(map[string]any); ok {
 		for path, d := range mx {
 			if g, k := group(path); g != nil && num(d) > num(g[k]) {
-				g[k] = num(d)
+				g[k] = clampNum(num(d))
 			}
 		}
 	}

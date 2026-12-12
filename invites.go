@@ -90,7 +90,9 @@ func (st *store) invite(code string) (*invite, error) {
 }
 
 func (st *store) invitesOf(comm int64) ([]invite, error) {
-	rows, err := st.db.Query(`SELECT code,comm,channel,by,created,expires,max_uses,uses,bypass FROM invites WHERE comm=? ORDER BY created DESC`, comm)
+	// Newest first. `created` is in ms and Windows' clock can give invites made back to back the same ms:
+	// rowid (insert order) breaks the tie, otherwise their order was arbitrary.
+	rows, err := st.db.Query(`SELECT code,comm,channel,by,created,expires,max_uses,uses,bypass FROM invites WHERE comm=? ORDER BY created DESC, rowid DESC`, comm)
 	if err != nil {
 		return nil, err
 	}

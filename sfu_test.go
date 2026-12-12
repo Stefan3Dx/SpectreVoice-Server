@@ -418,6 +418,7 @@ func TestBus(t *testing.T) {
 }
 
 func TestCrashReports(t *testing.T) {
+	freshCrashLimits(t, 10, 100) // the limiters are shared: earlier runs (-count) don't count against this one
 	s, srv := newTestServer(t, nil)
 	user := url.QueryEscape(s.makeToken(newUID(t)))
 	boss := newUID(t)

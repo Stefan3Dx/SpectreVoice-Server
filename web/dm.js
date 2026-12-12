@@ -13,6 +13,7 @@ import { t } from './i18n.js';
 import { setView, notify } from './chat.js';
 import { avatar } from './avatar.js';
 import * as E from './e2e.js';
+import { openFile, forgetFiles, cachedFile, previewRefused, PREVIEW_CAP, PREVIEW_SAYS } from './dmfiles.js';
 
 
 // ====== This browser's device key (IndexedDB, not extractable) ======
@@ -315,17 +316,6 @@ async function sendFile(peer, file) {
     xhr.send(new Blob([sealed.data]));
   } catch (e) { bar.remove(); toast(t('dmCantSend'), true); }
 }
-const blobs = new Map();
-async function openFile(att) {
-  if (!/^\/f\/[0-9a-f]{32}\/[A-Za-z0-9._-]{1,120}$/.test(att.url)) return null;
-  if (blobs.has(att.url)) return blobs.get(att.url);
-  const r = await fetch(att.url);
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const plain = await E.decryptFile(new Uint8Array(await r.arrayBuffer()), att.k, att.np);
-  const u = URL.createObjectURL(new Blob([plain], { type: /^image\/(png|jpeg|gif|webp)$/.test(att.mime) ? att.mime : 'application/octet-stream' }));
-  blobs.set(att.url, u);
-  return u;
-}
 function fileCard(att, box) {
   const card = el('a', { class: 'filecard', href: '#', rel: 'noopener' }, el('span', { text: '🔒📎' }), el('span', { class: 'fname', text: att.name }), el('span', { class: 'muted small', text: fmtSize(att.size) + ' · ' + t('download') }));
   card.onclick = async (ev) => {
@@ -337,9 +327,11 @@ function fileCard(att, box) {
       document.body.append(a); a.click(); a.remove();
     } catch { toast(t('dmFileBad'), true); }
   };
-  if (/^image\/(png|jpeg|gif|webp)$/.test(att.mime) && att.size < 15 * 1024 * 1024) {
-    if (blobs.has(att.url)) box.append(el('div', { class: 'picbox' }, el('img', { class: 'pic', src: blobs.get(att.url), alt: att.name })));
-    else openFile(att).then((u) => { if (u) { box.append(el('div', { class: 'picbox' }, el('img', { class: 'pic', src: u, alt: att.name }))); } }).catch(() => {});
+  // A preview by itself only for a picture that says it's small, and is (the bytes that come are counted:
+  // PREVIEW_CAP); a bigger one opens on a click
+  if (/^image\/(png|jpeg|gif|webp)$/.test(att.mime) && att.size < PREVIEW_SAYS && !previewRefused(att.url)) {
+    if (cachedFile(att.url)) box.append(el('div', { class: 'picbox' }, el('img', { class: 'pic', src: cachedFile(att.url), alt: att.name })));
+    else openFile(att, PREVIEW_CAP).then((u) => { if (u) { box.append(el('div', { class: 'picbox' }, el('img', { class: 'pic', src: u, alt: att.name }))); } }).catch(() => {});
   }
   return card;
 }
@@ -362,6 +354,7 @@ document.querySelector('#chat .chat-tabs').append(tab);
 tab.onclick = () => openDm(D.open || '');
 
 export function openDm(peer, name) {
+  if (D.open !== peer) forgetFiles(); // the last conversation's pictures go from memory
   D.open = peer;
   D.filter = '';
   if (peer && name) D.names.set(peer, name);

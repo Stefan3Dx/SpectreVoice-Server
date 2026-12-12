@@ -403,21 +403,51 @@ func TestPotPrize(t *testing.T) {
 		t.Fatal(bt.purse(sp, "B"))
 	}
 	// The cup: the weekend day's mark must be the keeper's
+	const cupID = "_cup:2026-11-28"
 	mustRefuse(t, k.do(map[string]any{"t": "pot", "op": "prize", "id": "tour2", "what": "cup"}), "pot", "cup")
-	mustTake(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:2026-11-28", "set": map[string]any{"by": "A"}}))
+	// A forged mark (another's uid in "by") is the writer's: "by" and "_by" are A's, so it gives K nothing
+	mustTake(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": cupID, "set": map[string]any{"by": "K"}}))
+	if rec := decodeRecord(bt.storedRaw(sp, "scores", cupID)); rec["by"] != "A" || rec["_by"] != "A" {
+		t.Fatalf("mark: %v", rec)
+	}
 	mustRefuse(t, k.do(map[string]any{"t": "pot", "op": "prize", "id": "tour2", "what": "cup"}), "pot", "cup")
-	mustTake(t, k.do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:2026-11-28", "set": map[string]any{"by": "K"}}))
+	// Written once: nobody overwrites the day's mark, not even its writer
+	mustRefuse(t, k.do(map[string]any{"t": "incr", "kind": "scores", "id": cupID, "set": map[string]any{"by": "K"}}), "incr", "owner")
+	mustRefuse(t, others[0].do(map[string]any{"t": "put", "kind": "scores", "id": cupID, "v": map[string]any{"by": "A"}}), "put", "owner")
+	// Its writer may clear it; then K claims the day first
+	mustRefuse(t, k.do(map[string]any{"t": "del", "kind": "scores", "id": cupID}), "del", "owner")
+	mustTake(t, others[0].do(map[string]any{"t": "del", "kind": "scores", "id": cupID}))
+	mustTake(t, k.do(map[string]any{"t": "incr", "kind": "scores", "id": cupID, "set": map[string]any{"by": "K"}}))
+	mustRefuse(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": cupID, "set": map[string]any{"by": "A"}}), "incr", "owner")
+	mustRefuse(t, others[0].do(map[string]any{"t": "put", "kind": "scores", "id": cupID, "v": map[string]any{"by": "A"}}), "put", "owner")
 	mustTake(t, k.do(map[string]any{"t": "pot", "op": "prize", "id": "tour2", "what": "cup"}))
 	if p := bt.pot(sp, "tour2"); p.V != 1000 {
 		t.Fatalf("cup: %+v", p)
 	}
-	// One cup a day in the space, whoever keeps it
+	// Only a day near today may be claimed (the apps' local day: UTC's or either side), and only a day
+	mustRefuse(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:2026-11-30", "set": map[string]any{"by": "A"}}), "incr", "old")
+	mustRefuse(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:2026-11-26", "set": map[string]any{"by": "A"}}), "incr", "old")
+	mustRefuse(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:soon", "set": map[string]any{"by": "A"}}), "incr", "bad")
+	mustTake(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:2026-11-27", "set": map[string]any{"by": "A"}}))
+	// Old marks anyone may clear (the apps' cleanup); today's only its writer
+	bt.s.bus.mu.Lock()
+	bt.s.bus.spaces[sp].set("scores", "_cup:2026-11-08", json.RawMessage(`{"by":"K","_by":"K"}`))
+	bt.s.bus.mu.Unlock()
+	mustTake(t, others[0].do(map[string]any{"t": "del", "kind": "scores", "id": "_cup:2026-11-08"}))
+	if bt.storedRaw(sp, "scores", "_cup:2026-11-08") != nil {
+		t.Fatal("old mark kept")
+	}
+	mustRefuse(t, others[0].do(map[string]any{"t": "del", "kind": "scores", "id": cupID}), "del", "owner")
+	// One cup a day in the space, whoever keeps it: A can't take K's mark, so A's table gets no cup
 	mustTake(t, others[0].do(map[string]any{"t": "pot", "op": "open", "id": "tour3", "kind": "tour"}))
 	for _, c := range []*busConn{k, others[1], others[2]} {
 		mustTake(t, c.do(map[string]any{"t": "pot", "op": "allow", "id": "tour3", "keeper": "A", "n": 0.0}))
 	}
-	mustTake(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": "_cup:2026-11-28", "set": map[string]any{"by": "A"}}))
-	mustRefuse(t, others[0].do(map[string]any{"t": "pot", "op": "prize", "id": "tour3", "what": "cup"}), "pot", "once")
+	mustRefuse(t, others[0].do(map[string]any{"t": "incr", "kind": "scores", "id": cupID, "set": map[string]any{"by": "A"}}), "incr", "owner")
+	mustRefuse(t, others[0].do(map[string]any{"t": "pot", "op": "prize", "id": "tour3", "what": "cup"}), "pot", "cup")
+	if p := bt.pot(sp, "tour3"); p.V != 0 || p.Pz {
+		t.Fatalf("A's table got a cup: %+v", p)
+	}
 	// Another keeper's own tournament prize is its own
 	mustTake(t, others[0].do(map[string]any{"t": "pot", "op": "prize", "id": "tour3", "what": "tour"}))
 	// On a weekday, no cup

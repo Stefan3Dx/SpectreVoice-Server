@@ -95,7 +95,10 @@ func (sp *busSpace) writePurse(uid string, rec map[string]any, by string) error 
 	}
 	purses := sp.state["lei"]
 	rec["_by"], rec["_a"] = by, true
-	raw, _ := json.Marshal(rec)
+	raw, err := json.Marshal(rec)
+	if err != nil || len(raw) == 0 {
+		return errLeiFull // never a purse stored as nothing
+	}
 	if len(raw) > busMaxValue || (purses[uid] == nil && len(purses) >= busKinds["lei"]) || sp.size+len(raw)-len(purses[uid]) > busMaxSpace {
 		return errLeiFull
 	}
@@ -207,11 +210,13 @@ func (sp *busSpace) potPay(p *pot, uid string, n int64) int64 {
 }
 
 // potRefund gives what's in the pot back to those who put it in, by how much each put in net (the first, by the
-// members' order, gets the odd Lei); a pot nobody put anything in is just emptied.
-func (sp *busSpace) potRefund(p *pot) {
+// members' order, gets the odd Lei); a pot nobody put anything in is just emptied. A share that can't be paid (a
+// purse that can't be written: errLeiFull) stays in the pot, as that person's alone: what's returned is how much
+// stayed (0: all given back), and the pot must then be kept, not deleted.
+func (sp *busSpace) potRefund(p *pot) int64 {
 	if p.V <= 0 {
 		p.V, p.In = 0, map[string]int64{}
-		return
+		return 0
 	}
 	var who []string
 	seen := map[string]bool{}
@@ -235,7 +240,7 @@ func (sp *busSpace) potRefund(p *pot) {
 	if total.Sign() == 0 {
 		log.Printf("bus: pot of %s: %d Lei nobody put in, gone", p.K, p.V)
 		p.V, p.In = 0, map[string]int64{}
-		return
+		return 0
 	}
 	shares := make([]int64, len(who))
 	given := int64(0)
@@ -245,14 +250,18 @@ func (sp *busSpace) potRefund(p *pot) {
 		given += shares[i]
 	}
 	shares[0] += p.V - given
+	unpaid, left := map[string]int64{}, int64(0)
 	for i, uid := range who {
 		if shares[i] > 0 {
 			if _, err := sp.movePurse(uid, float64(shares[i]), p.K); err != nil {
-				log.Printf("bus: !!! %d Lei of a pot not given back to %s: %v", shares[i], uid, err)
+				log.Printf("bus: !!! %d Lei of a pot not given back to %s: %v (kept in the pot)", shares[i], uid, err)
+				unpaid[uid] += shares[i]
+				left += shares[i]
 			}
 		}
 	}
-	p.V, p.In = 0, map[string]int64{}
+	p.V, p.In = left, unpaid
+	return left
 }
 
 // keeperSeen: uid is connected to the space: its pots aren't gone.
@@ -300,7 +309,16 @@ func (sp *busSpace) sweepPots(now time.Time) {
 		case p == nil:
 			sp.delPot(id)
 		case p.Gone != 0 && ms-p.Gone > potGoneGrace.Milliseconds(), p.V > 0 && ms-p.At > potIdleFull.Milliseconds():
-			sp.potRefund(p)
+			if left := sp.potRefund(p); left > 0 {
+				// Kept with what couldn't be given back, tried again after the same wait (not every tick)
+				log.Printf("bus: !!! pot %s of %s: %d Lei not given back, kept", id, p.K, left)
+				p.At = ms
+				if p.Gone != 0 {
+					p.Gone = ms
+				}
+				sp.putPot(id, p)
+				continue
+			}
 			sp.delPot(id)
 		case p.V <= 0 && ms-p.At > potIdleEmpty.Milliseconds():
 			sp.delPot(id)
@@ -415,8 +433,12 @@ func (b *bus) potOp(sp *busSpace, c *busClient, m map[string]any, raw []byte) {
 			if !keeperOnly() {
 				return
 			}
-			// Started again: what's in it goes back
-			sp.potRefund(p)
+			// Started again: what's in it goes back (all of it, or the table isn't started again)
+			if sp.potRefund(p) > 0 {
+				sp.putPot(id, p)
+				refuse("full", "some Lei could not be given back; try again")
+				return
+			}
 			p.Kind, p.Gone, p.At = kind, 0, ms
 		} else {
 			mine := 0
@@ -540,7 +562,8 @@ func (b *bus) potOp(sp *busSpace, c *busClient, m map[string]any, raw []byte) {
 				if wd != time.Saturday && wd != time.Sunday {
 					continue
 				}
-				if by, _ := decodeRecord(sp.state["scores"]["_cup:"+day])["by"].(string); by == c.uid {
+				// "_by": the server's stamp of who wrote the mark ("by" is the client's own field)
+				if by, _ := decodeRecord(sp.state["scores"][busCupPrefix+day])["_by"].(string); by == c.uid {
 					mark, amount = potMarkPrefix+"cup:"+day, potPrizeCup
 					break
 				}
@@ -568,7 +591,11 @@ func (b *bus) potOp(sp *busSpace, c *busClient, m map[string]any, raw []byte) {
 		if !keeperOnly() {
 			return
 		}
-		sp.potRefund(p)
+		if sp.potRefund(p) > 0 {
+			sp.putPot(id, p)
+			refuse("full", "some Lei could not be given back; try again")
+			return
+		}
 		sp.delPot(id)
 	default:
 		refuse("bad", "unknown pot op")

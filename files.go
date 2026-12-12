@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -117,12 +118,27 @@ func (fs *fileStore) done(space string, reserved, kept int64) {
 
 var safeName = regexp.MustCompile(`[^A-Za-z0-9._ ()\-\[\]]+`)
 
+// Windows' device names (CON, NUL, COM1…: with any extension, the name opens the device, not a file): on a
+// Windows server such a name gets a "_" in front. A var so tests check it on any OS; elsewhere these are
+// ordinary names (and files kept under them before must still be found).
+var (
+	reservedNames  = runtime.GOOS == "windows"
+	reservedNameRe = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9]|lpt[0-9])$`)
+)
+
 func cleanFileName(n string) string {
 	n = filepath.Base(strings.ReplaceAll(n, "\\", "/"))
 	n = safeName.ReplaceAllString(n, "_")
 	n = strings.Trim(n, ". ")
 	if n == "" {
 		n = "file"
+	}
+	if reservedNames {
+		// Windows reads the part before the first dot, its trailing spaces ignored ("NUL .txt" is NUL)
+		base, _, _ := strings.Cut(n, ".")
+		if reservedNameRe.MatchString(strings.TrimRight(base, " ")) {
+			n = "_" + n
+		}
 	}
 	if len(n) > 120 {
 		ext := filepath.Ext(n)
