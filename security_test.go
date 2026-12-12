@@ -56,7 +56,7 @@ func newBusTest(t *testing.T, mod func(*config), prep func(*server)) *busTest {
 	}
 	srv := httptest.NewServer(s.handler())
 	t.Cleanup(s.store.close)
-	t.Cleanup(s.bus.conns.Wait) // runs before the temp dir goes: the last one out saves there
+	t.Cleanup(s.bus.close) // runs before the temp dir goes: the last one out saves there, nothing after
 	t.Cleanup(srv.Close)
 	return &busTest{t: t, s: s, srv: srv, url: "ws" + strings.TrimPrefix(srv.URL, "http") + "/bus"}
 }

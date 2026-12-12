@@ -30,14 +30,18 @@ func newTestServer(t *testing.T, mod func(*config)) (*server, *httptest.Server) 
 		t.Fatal(err)
 	}
 	hs := httptest.NewServer(s.handler())
-	t.Cleanup(func() {
-		hs.Close()
-		s.store.close()
-		if s.udpMux != nil {
-			_ = s.udpMux.Close() // the one UDP port goes back (a second -count run binds it again)
-		}
-	})
+	t.Cleanup(func() { closeTestServer(s, hs) })
 	return s, hs
+}
+
+// closeTestServer is newTestServer's cleanup (it runs before the temp dir goes).
+func closeTestServer(s *server, hs *httptest.Server) {
+	hs.Close()
+	s.bus.close() // hs.Close doesn't wait for the bus sockets: their last saves land now, nothing is written after
+	s.store.close()
+	if s.udpMux != nil {
+		_ = s.udpMux.Close() // the one UDP port goes back (a second -count run binds it again)
+	}
 }
 
 type tclient struct {

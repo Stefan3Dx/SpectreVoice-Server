@@ -283,16 +283,31 @@ type bus struct {
 	notify    func(uid, text string)
 	notified  map[string]bool              // told to update their app this run (lei.go oldApp)
 	member    func(space, uid string) bool // uid is on the server of this space (gifts go only to them)
+
+	// Shutdown (close): closing (under mu) turns new joins away; closed (under fileMu, set after the last save)
+	// means nothing more is written to dir. stop ends the saver, saverDone is closed once it has returned.
+	closing   bool
+	closed    bool
+	closeOnce sync.Once
+	stop      chan struct{}
+	saverDone chan struct{}
 }
 
+// busCloseWait bounds how long close waits for the bus connections to end (a play check may be on the network).
+const busCloseWait = 5 * time.Second
+
 func newBus(dir string) *bus {
-	b := &bus{dir: dir, spaces: map[string]*busSpace{}, maxSpaces: 64}
+	b := &bus{dir: dir, spaces: map[string]*busSpace{}, maxSpaces: 64, stop: make(chan struct{}), saverDone: make(chan struct{})}
 	if dir != "" {
 		if err := os.MkdirAll(filepath.Join(dir, "backups"), 0o755); err != nil {
 			log.Printf("bus: %v (nothing kept on disk)", err)
 			b.dir = ""
 		}
+	}
+	if b.dir != "" {
 		go b.saver()
+	} else {
+		close(b.saverDone)
 	}
 	if b.dir != "" {
 		log.Printf("bus: kept in %s", b.dir)
@@ -381,6 +396,14 @@ func (b *bus) leave(sp *busSpace, c *busClient) {
 		return
 	}
 	delete(b.spaces, sp.name)
+	if b.closed {
+		// Past close's last save (a connection that outlived its wait): nothing is written after a shutdown
+		if sp.dirty {
+			log.Printf("bus: !!! space %q not saved: the server has stopped", sp.name)
+		}
+		b.mu.Unlock()
+		return
+	}
 	var data []byte
 	var err error
 	if sp.dirty {
@@ -420,22 +443,73 @@ func (b *bus) drop(name string) {
 		}
 	}
 	b.mu.Unlock()
-	if b.dir != "" {
+	if b.dir != "" && !b.closed {
 		_ = os.Remove(spaceFile(b.dir, name))
 	}
 }
 
-// saver writes changed spaces every few seconds.
+// saver writes changed spaces every few seconds (and tries again those that couldn't be written) until close.
 func (b *bus) saver() {
-	for range time.Tick(3 * time.Second) {
-		b.saveDirty()
+	defer close(b.saverDone)
+	tick := time.NewTicker(3 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-b.stop:
+			return
+		case <-tick.C:
+			b.saveDirty()
+		}
 	}
+}
+
+// close stops the bus for a shutdown: new joins are turned away, the connections still open are closed (the last
+// one out of each space saves it), the saver stops, what is still unsaved (a failed save kept for a retry, a
+// change made meanwhile) is written once more, and from then on nothing is written to the data folder.
+func (b *bus) close() {
+	if b == nil {
+		return
+	}
+	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		b.closing = true
+		for _, sp := range b.spaces {
+			for c := range sp.clients {
+				c.close()
+			}
+		}
+		b.mu.Unlock()
+		// httptest's and http.Server's Close/Shutdown don't wait for hijacked (websocket) connections: done here
+		ended := make(chan struct{})
+		go func() { b.conns.Wait(); close(ended) }()
+		select {
+		case <-ended:
+		case <-time.After(busCloseWait):
+			log.Printf("bus: !!! connections still busy after %v; stopping anyway", busCloseWait)
+		}
+		close(b.stop)
+		<-b.saverDone // a save in progress ends first
+		b.fileMu.Lock()
+		defer b.fileMu.Unlock()
+		if b.dir != "" {
+			b.saveDirtyLocked()
+		}
+		b.closed = true
+	})
 }
 
 func (b *bus) saveDirty() {
 	// fileMu: a space being unloaded meanwhile isn't overwritten by this older copy, nor read back half-written
 	b.fileMu.Lock()
 	defer b.fileMu.Unlock()
+	if b.closed {
+		return
+	}
+	b.saveDirtyLocked()
+}
+
+// saveDirtyLocked writes the changed spaces (b.fileMu held).
+func (b *bus) saveDirtyLocked() {
 	b.mu.Lock()
 	snaps := map[*busSpace][]byte{}
 	now := time.Now()
@@ -668,7 +742,9 @@ func (s *server) handleBus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sp, err := (*busSpace)(nil), error(nil)
-	if held >= busSpacesPerUID && !c.staff {
+	if b.closing {
+		err = errors.New("the server is stopping")
+	} else if held >= busSpacesPerUID && !c.staff {
 		err = errors.New("you're connected to too many spaces at once")
 	} else {
 		sp, err = b.load(name)

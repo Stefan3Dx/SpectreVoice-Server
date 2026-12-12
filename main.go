@@ -329,21 +329,21 @@ func main() {
 }
 
 // shutdown stops the server cleanly: what the bus changed in its last seconds is written first (its saver runs
-// every 3 s), then requests in flight get a few seconds to end, the TV player stops and the database closes.
+// every 3 s), then requests in flight get a few seconds to end, the TV player stops, the bus closes (its last
+// saves made, its saver stopped) and the database closes.
 func (s *server) shutdown(srv *http.Server) {
-	save := func() {
-		if s.bus != nil && s.bus.dir != "" {
-			s.bus.saveDirty()
-		}
+	if s.bus != nil && s.bus.dir != "" {
+		s.bus.saveDirty()
 	}
-	save()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		_ = srv.Close()
 	}
 	s.tv.stopAll()
-	save() // what came over the sockets still open meanwhile
+	// The bus sockets (hijacked, so Shutdown didn't wait for them) close and save, the saver and its retries stop,
+	// what is left is written once more; nothing goes to the bus folder after this
+	s.bus.close()
 	s.store.close()
 }
 
