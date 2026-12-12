@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,7 +19,12 @@ const (
 	searchPage   = 50
 	searchMinLen = 2
 	searchMaxLen = 64
+	// searchTimeout bounds one search (a LIKE over every message of the conversations it may read: no index serves
+	// it); past it the statement is interrupted and the search refused, so it can't hold a read connection for long
+	searchTimeout = 3 * time.Second
 )
+
+var errSearchSlow = errors.New("search took too long, try a narrower one")
 
 // searchOp: may this session search now? Two a second, bursts of five.
 func (ss *session) searchOp() bool {
@@ -92,6 +99,12 @@ func (h *hub) readableConvs(ss *session) []string {
 // searchFor finds up to limit messages with q in them (case-insensitive) in convs (never a private chat's, nor an
 // encrypted line); newest first, older than before (0: the newest); more says whether older matches exist.
 func (st *store) searchFor(convs []string, q string, before int64, limit int) ([]chatMsg, bool, error) {
+	return st.searchCtx(context.Background(), convs, q, before, limit)
+}
+
+// searchCtx is searchFor within ctx and searchTimeout, and within the store's cap on concurrent searches; it runs on
+// the read pool, so a long one holds up neither sends nor history loads.
+func (st *store) searchCtx(ctx context.Context, convs []string, q string, before int64, limit int) ([]chatMsg, bool, error) {
 	if before <= 0 {
 		before = 1 << 62
 	}
@@ -111,12 +124,26 @@ func (st *store) searchFor(convs []string, q string, before int64, limit int) ([
 	}
 	where += " AND conv IN (" + strings.TrimSuffix(strings.Repeat("?,", len(scope)), ",") + ")"
 	args = append(args, limit+1)
-	rows, err := st.db.Query(`SELECT `+msgCols+` FROM messages WHERE `+where+` ORDER BY id DESC LIMIT ?`, args...)
+	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel() // only once scanMessages has read every row: the driver interrupts the statement when ctx ends
+	select {
+	case st.searches <- struct{}{}:
+		defer func() { <-st.searches }()
+	case <-ctx.Done():
+		return nil, false, errSearchSlow
+	}
+	rows, err := st.rd.QueryContext(ctx, `SELECT `+msgCols+` FROM messages WHERE `+where+` ORDER BY id DESC LIMIT ?`, args...)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, errSearchSlow
+		}
 		return nil, false, err
 	}
 	items, err := st.scanMessages(rows)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, errSearchSlow
+		}
 		return nil, false, err
 	}
 	more := len(items) > limit

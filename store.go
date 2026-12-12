@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -74,9 +75,15 @@ type chatMsg struct {
 const msgCols = "id,conv,from_uid,from_name,text,at,edited,deleted,enc,sys"
 
 type store struct {
-	db    *sql.DB
-	mu    sync.Mutex
-	roles map[string]role // cached
+	db *sql.DB // the one writer connection: every write, transaction and read-then-write goes here
+	// rd: a pool of read-only connections (query_only) for history and search, so a long search doesn't hold up
+	// sends and history loads behind the writer; WAL lets them read while it writes. st.db when it couldn't be opened.
+	rd *sql.DB
+	// searches: at most this many searches at once (searchFor), fewer than rd's connections, so searches never take
+	// all of them from history loads
+	searches chan struct{}
+	mu       sync.Mutex
+	roles    map[string]role // cached
 	// roleGen counts setRole's changes to roles, so a loadRole that read the database before one doesn't undo it
 	roleGen uint64
 }
@@ -92,15 +99,17 @@ CREATE TABLE IF NOT EXISTS e2e_devices(uid TEXT NOT NULL, dev TEXT NOT NULL, rec
 `
 
 func openStore(path string) (*store, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	// synchronous(NORMAL): in WAL the database stays consistent after any crash; only the last commits before an OS
+	// crash or power loss can be lost (a process crash loses nothing). FULL would fsync on every commit.
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1) // one writer; SQLite serialises anyway
+	db.SetMaxOpenConns(1) // one writer connection (SQLite serialises writes anyway), plus the read pool (st.rd) for history and search
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
-	st := &store{db: db, roles: map[string]role{}}
+	st := &store{db: db, roles: map[string]role{}, searches: make(chan struct{}, searchConcurrency)}
 	// End-to-end encrypted private messages (e2e.go): their envelope, in a column of its own
 	if !st.hasColumn("messages", "enc") {
 		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN enc TEXT NOT NULL DEFAULT ''`); err != nil {
@@ -129,10 +138,33 @@ func openStore(path string) (*store, error) {
 		}
 		rows.Close()
 	}
+	// The read pool, opened after the schema and its migrations ran on the writer. query_only rather than mode=ro: a
+	// mode=ro connection in WAL depends on the -shm/-wal files in more ways, one more thing to fail on odd volumes.
+	st.rd = db
+	if rd, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)&_pragma=query_only(1)"); err != nil {
+		log.Printf("store: no read pool (%v): history and search share the writer", err)
+	} else if err := rd.Ping(); err != nil {
+		_ = rd.Close()
+		log.Printf("store: no read pool (%v): history and search share the writer", err)
+	} else {
+		rd.SetMaxOpenConns(readPoolSize)
+		rd.SetMaxIdleConns(readPoolSize)
+		st.rd = rd
+	}
 	return st, nil
 }
 
-func (st *store) close() { _ = st.db.Close() }
+const (
+	readPoolSize      = 4
+	searchConcurrency = 2 // < readPoolSize
+)
+
+func (st *store) close() {
+	if st.rd != nil && st.rd != st.db {
+		_ = st.rd.Close()
+	}
+	_ = st.db.Close()
+}
 
 // seen records a proven uid (its key and name) and gives its role.
 func (st *store) seen(uid, pub, name string) role {
@@ -349,7 +381,7 @@ func (st *store) history(conv string, before int64, limit int) ([]chatMsg, error
 	if before <= 0 {
 		before = 1 << 62
 	}
-	rows, err := st.db.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id<? ORDER BY id DESC LIMIT ?`, conv, before, limit)
+	rows, err := st.rd.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id<? ORDER BY id DESC LIMIT ?`, conv, before, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +423,7 @@ func (st *store) scanMessages(rows *sql.Rows) ([]chatMsg, error) {
 
 // historyAfter gives up to limit messages of conv newer than after, oldest first (an app catching up).
 func (st *store) historyAfter(conv string, after int64, limit int) ([]chatMsg, error) {
-	rows, err := st.db.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id>? ORDER BY id ASC LIMIT ?`, conv, after, limit)
+	rows, err := st.rd.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id>? ORDER BY id ASC LIMIT ?`, conv, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +433,7 @@ func (st *store) historyAfter(conv string, after int64, limit int) ([]chatMsg, e
 // historyAround gives up to half messages up to and including id and half after it, oldest first, and whether
 // older and newer ones exist beyond them.
 func (st *store) historyAround(conv string, id int64, half int) (items []chatMsg, older, newer bool, err error) {
-	rows, err := st.db.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id<=? ORDER BY id DESC LIMIT ?`, conv, id, half+1)
+	rows, err := st.rd.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id<=? ORDER BY id DESC LIMIT ?`, conv, id, half+1)
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -415,7 +447,7 @@ func (st *store) historyAround(conv string, id int64, half int) (items []chatMsg
 	for i, j := 0, len(before)-1; i < j; i, j = i+1, j-1 {
 		before[i], before[j] = before[j], before[i]
 	}
-	rows, err = st.db.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id>? ORDER BY id ASC LIMIT ?`, conv, id, half+1)
+	rows, err = st.rd.Query(`SELECT `+msgCols+` FROM messages WHERE conv=? AND id>? ORDER BY id ASC LIMIT ?`, conv, id, half+1)
 	if err != nil {
 		return nil, false, false, err
 	}
