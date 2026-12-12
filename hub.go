@@ -230,6 +230,7 @@ type hub struct {
 	gate     ipGate
 	tempNext int64                  // the last temporary channel's id (tempch.go)
 	tempMade map[string][]time.Time // when each person made their last temporary channels (rate)
+	tempPass map[string][]time.Time // when temp-edit last hashed a password for each person (rate)
 	pokeAt   map[string]time.Time   // the last poke from one person to another ("from\x00to"), for pokeGap
 	// Streams watched from the streamer's channel (watchch.go): when each person's last session went, and
 	// whether a look at the channels is on its way
@@ -242,7 +243,7 @@ type hub struct {
 }
 
 func newHub(s *server) (*hub, error) {
-	h := &hub{s: s, sessions: map[int]*session{}, chans: map[int64]*channel{}, live: map[string]liveStream{}, acc: map[int64]*commAccess{}, tempMade: map[string][]time.Time{}, pokeAt: map[string]time.Time{}, leftAt: map[string]time.Time{}, watchGrace: watchGrace}
+	h := &hub{s: s, sessions: map[int]*session{}, chans: map[int64]*channel{}, live: map[string]liveStream{}, acc: map[int64]*commAccess{}, tempMade: map[string][]time.Time{}, tempPass: map[string][]time.Time{}, pokeAt: map[string]time.Time{}, leftAt: map[string]time.Time{}, watchGrace: watchGrace}
 	cs, err := s.store.channels()
 	if err != nil {
 		return nil, err

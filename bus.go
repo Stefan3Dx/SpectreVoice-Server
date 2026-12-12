@@ -925,7 +925,9 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	f := filepath.Join(dir, id)
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
+		lift := bodyDeadline(w, r, bodyWait)
 		data, err := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
+		lift()
 		if err != nil || len(data) > 1<<20 || len(data) == 0 {
 			http.Error(w, "too big", http.StatusRequestEntityTooLarge)
 			return

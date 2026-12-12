@@ -111,6 +111,27 @@ type callHub struct {
 	sig     map[string]*callBucket // by session id
 	decl    map[string]*callBucket // /v1/call/decline, by address
 	ring    time.Duration
+	pruned  time.Time // invites and pairs last cleared of what no longer limits anyone
+}
+
+// callPruneAt: past this many callers or pairs, an invite clears the ones that no longer limit (once a minute).
+const callPruneAt = 1024
+
+// prune drops the pairs with no invite in the last hour and the callers whose budget has refilled completely (a
+// fresh one starts that way, so no decision changes); ch.mu held. Without it every identity that ever rang
+// someone stays in both maps until a restart.
+func (ch *callHub) prune(now time.Time) {
+	ch.pruned = now
+	for k, l := range ch.pairs {
+		if len(l) == 0 || now.Sub(l[len(l)-1]) >= time.Hour {
+			delete(ch.pairs, k)
+		}
+	}
+	for k, b := range ch.invites {
+		if b.tokens+now.Sub(b.at).Seconds()*callInviteRate >= callInviteBurst {
+			delete(ch.invites, k)
+		}
+	}
 }
 
 func newCallHub(ring time.Duration) *callHub {
@@ -320,7 +341,14 @@ func (h *hub) callInvite(ss *session, to, n string) {
 			recent = append(recent, at)
 		}
 	}
-	ch.pairs[pair] = recent
+	if len(recent) == 0 {
+		delete(ch.pairs, pair) // no empty histories kept: a refusal below leaves no key behind
+	} else {
+		ch.pairs[pair] = recent
+	}
+	if (len(ch.pairs) > callPruneAt || len(ch.invites) > callPruneAt) && now.Sub(ch.pruned) >= time.Minute {
+		ch.prune(now)
+	}
 	if len(recent) >= callPairHour || !takeBucket(ch.invites, ss.uid, callInviteBurst, callInviteRate) {
 		ch.mu.Unlock()
 		ss.refuse("call-invite", "rate", "too many calls, wait a little")
@@ -798,7 +826,10 @@ func (s *server) handleCallDecline(w http.ResponseWriter, r *http.Request) {
 		Call string `json:"call"`
 		T    string `json:"t"`
 	}
-	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&q) != nil || !callIDRe.MatchString(q.Call) {
+	lift := bodyDeadline(w, r, bodyWait)
+	bad := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&q) != nil
+	lift()
+	if bad || !callIDRe.MatchString(q.Call) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}

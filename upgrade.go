@@ -137,7 +137,10 @@ func (l *licensing) upgradeErr() error {
 	return l.upLast
 }
 
-// upgradeLoop fetches the Plus build and runs it; tried again every 15 minutes while a donation is active.
+// upgradeLoop fetches the Plus build and runs it; tried again every 15 minutes while a donation is active. A
+// genuine kept build that isn't older than this one is run without a new download; when running it fails (exec
+// isn't there on Windows, a noexec mount, a sandbox), the next try waits hours, not minutes, and the build kept is
+// used again (each try would otherwise download ~200 MB).
 func (l *licensing) upgradeLoop() {
 	l.upMu.Lock()
 	if l.upgrading {
@@ -147,29 +150,55 @@ func (l *licensing) upgradeLoop() {
 	l.upgrading = true
 	l.upMu.Unlock()
 	defer func() { l.upMu.Lock(); l.upgrading = false; l.upMu.Unlock() }()
+	lastExec := ""
 	for l.hasActive() {
-		path, err := l.fetchPlus()
+		path, err := l.keptPlus(), error(nil)
+		if path == "" {
+			path, err = l.fetchPlus()
+		}
 		l.upMu.Lock()
 		l.upLast = err
 		l.upMu.Unlock()
-		if err == nil {
-			log.Printf("plus: installed, restarting into it")
-			// What the bus changed in the last seconds is written first: exec doesn't wait for its saver
-			if l.s != nil && l.s.bus != nil && l.s.bus.dir != "" {
-				l.s.bus.saveDirty()
-			}
-			if err = execPlus(path); err == nil {
-				return
-			}
+		if err != nil {
 			log.Printf("plus: %v", err)
-		} else {
+			time.Sleep(upgradeRetry)
+			continue
+		}
+		log.Printf("plus: installed, restarting into it")
+		// What the bus changed in the last seconds is written first: exec doesn't wait for its saver
+		if l.s != nil && l.s.bus != nil && l.s.bus.dir != "" {
+			l.s.bus.saveDirty()
+		}
+		if err = execPlus(path); err == nil {
+			return
+		}
+		err = fmt.Errorf("this system cannot switch to the Plus build in place (%v); the build is kept in %s", err, path)
+		l.upMu.Lock()
+		l.upLast = err
+		l.upMu.Unlock()
+		if err.Error() != lastExec { // once per reason, not every pass
+			lastExec = err.Error()
 			log.Printf("plus: %v", err)
 		}
-		time.Sleep(upgradeRetry)
+		time.Sleep(upgradeExecRetry)
 	}
 }
 
-var upgradeRetry = 15 * time.Minute
+// keptPlus: the kept Plus build's path when it is genuine and not older than this server ("" when one must be
+// downloaded).
+func (l *licensing) keptPlus() string {
+	path, m, err := verifyPlus(l.data, l.vendor)
+	if err != nil || cmpVersion(m.Version, version) < 0 {
+		return ""
+	}
+	return path
+}
+
+// Vars so tests can change them: after a download or network error, and after the build couldn't be run.
+var (
+	upgradeRetry     = 15 * time.Minute
+	upgradeExecRetry = 6 * time.Hour
+)
 
 // fetchPlus downloads the Plus build for this machine and keeps it once its signature checks out.
 func (l *licensing) fetchPlus() (string, error) {

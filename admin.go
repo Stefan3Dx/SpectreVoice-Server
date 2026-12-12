@@ -180,7 +180,9 @@ func (s *server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req map[string]any
+		lift := bodyDeadline(w, r, bodyWait)
 		_ = json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req)
+		lift()
 		out = s.adminAction(uid, strings.TrimPrefix(path, "/api/"), req)
 	default:
 		http.NotFound(w, r)

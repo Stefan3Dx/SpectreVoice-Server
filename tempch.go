@@ -18,7 +18,10 @@ package main
 
 import (
 	"log"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // tempBase: every temporary channel's id is above it (2^42, still exact in JSON's doubles).
@@ -29,7 +32,36 @@ var (
 	tempTick       = 2 * time.Second
 	tempRateN      = 3
 	tempRateWindow = 5 * time.Minute
+	// temp-edit with a password: bcrypt runs (~70 ms of a core) a few times a minute per person, no more
+	tempPassN      = 5
+	tempPassWindow = time.Minute
 )
+
+// tempPassWork counts the bcrypt runs temp-edit did (hash or compare), for the tests.
+var tempPassWork atomic.Int64
+
+// tempPassTry: uid may have another password hashed by temp-edit now (counted when true); h.mu held. Keyed by
+// person, not session: three sessions and reconnects don't multiply it. Separate from the join tries (passTry),
+// so changing your channel's password doesn't lock you out of a locked channel.
+func (h *hub) tempPassTry(uid string, now time.Time) bool {
+	for u, l := range h.tempPass { // forgotten after the window, so the map can't grow
+		if len(l) > 0 && now.Sub(l[len(l)-1]) >= tempPassWindow {
+			delete(h.tempPass, u)
+		}
+	}
+	kept := h.tempPass[uid][:0]
+	for _, at := range h.tempPass[uid] {
+		if now.Sub(at) < tempPassWindow {
+			kept = append(kept, at)
+		}
+	}
+	if len(kept) >= tempPassN {
+		h.tempPass[uid] = kept
+		return false
+	}
+	h.tempPass[uid] = append(kept, now)
+	return true
+}
 
 // isTempID: an id of a temporary channel (kept or not).
 func isTempID(id int64) bool { return id >= tempBase }
@@ -193,12 +225,39 @@ func (h *hub) tempEdit(ss *session, m map[string]any) {
 	}
 	var hash *string
 	if p, ok := m["password"].(string); ok {
-		hp, err := hashPass(p)
-		if err != nil {
-			ss.refuse(t, "bad", err.Error())
-			return
+		if p == "" { // taking the password away: no bcrypt, never limited
+			hash = &p
+		} else {
+			if len(p) > 72 {
+				ss.refuse(t, "bad", "password too long")
+				return
+			}
+			// Limited before any bcrypt work (a hash or a compare each cost the same), per person
+			h.mu.Lock()
+			allowed := h.tempPassTry(ss.uid, time.Now())
+			cur := ""
+			if c := h.chans[id]; c != nil {
+				cur = c.pass
+			}
+			h.mu.Unlock()
+			if !allowed {
+				ss.refuse(t, "rate", "too many password changes; wait a minute")
+				return
+			}
+			tempPassWork.Add(1)
+			// The same password again keeps the hash it has
+			if cur == "" || bcrypt.CompareHashAndPassword([]byte(cur), []byte(p)) != nil {
+				hp, err := hashPass(p)
+				if cur != "" {
+					tempPassWork.Add(1)
+				}
+				if err != nil {
+					ss.refuse(t, "bad", err.Error())
+					return
+				}
+				hash = &hp
+			}
 		}
-		hash = &hp
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()

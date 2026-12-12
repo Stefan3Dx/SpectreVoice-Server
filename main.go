@@ -527,6 +527,44 @@ func (s *server) mayUseSpace(name, uid string) bool {
 	return c != 0 && (s.store.isMember(c, uid) || s.store.role(uid).atLeast(roleAdmin)) && (s.mods == nil || !s.mods.banned(uid, c))
 }
 
+// How long a request's body may take to arrive (vars so tests can change them). The server has no ReadTimeout (it
+// would cut the websockets and the long uploads, which set their own), so each handler that reads a body sets one.
+var (
+	bodyWait    = 30 * time.Second  // small bodies: JSON, crash reports, backups, playlists, forms
+	bodyWaitBig = 120 * time.Second // the soundboard's 8 MB (~0.5 Mbit/s on a weak phone link)
+)
+
+// bodyDeadline ends the body's read after d; the returned func lifts it once the whole body is in. It must be
+// lifted then: once the body is read to its end, net/http keeps a read going in the background, and a deadline
+// passing there cancels the request's context (work after the read, like the soundboard's transcode, runs under
+// it). It must not be lifted before the end: net/http reads what is left of a body (up to 256 KB) once the handler
+// answers, and that read needs the deadline as much.
+func bodyDeadline(w http.ResponseWriter, r *http.Request, d time.Duration) func() {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(d))
+	b := &eofBody{ReadCloser: r.Body}
+	r.Body = b
+	return func() {
+		if b.eof {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+	}
+}
+
+// eofBody notes when a request's body has been read to its end.
+type eofBody struct {
+	io.ReadCloser
+	eof bool
+}
+
+func (b *eofBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.eof = true
+	}
+	return n, err
+}
+
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/ws", s.hub.handle)

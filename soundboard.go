@@ -482,7 +482,9 @@ func (s *server) handleSoundUpload(w http.ResponseWriter, r *http.Request) {
 		sbJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "the file is bigger than 8 MB", "why": "big"})
 		return
 	}
+	lift := bodyDeadline(w, r, bodyWaitBig)
 	data, err := io.ReadAll(io.LimitReader(r.Body, sbInMax+1))
+	lift()
 	if err != nil {
 		sbJSON(w, http.StatusBadRequest, map[string]string{"error": "the upload broke off", "why": "bad"})
 		return

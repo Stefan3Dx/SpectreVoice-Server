@@ -966,7 +966,9 @@ func (s *server) handleTVPlaylist(w http.ResponseWriter, r *http.Request) {
 		tvJSON(w, http.StatusForbidden, map[string]string{"error": tvWhyText["role"], "why": "role"})
 		return
 	}
+	lift := bodyDeadline(w, r, bodyWait)
 	data, err := io.ReadAll(io.LimitReader(r.Body, tvListMax+1))
+	lift()
 	if err != nil {
 		tvJSON(w, http.StatusBadRequest, map[string]string{"error": "the upload broke off", "why": "bad"})
 		return

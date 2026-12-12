@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"mime"
@@ -33,6 +34,98 @@ type fileStore struct {
 	reserved  int64 // bytes promised to uploads still going
 	spaceUsed map[string]int64
 	spaceRes  map[string]int64
+
+	// Uploads going on per person and per address: a few stalled uploads can't hold the whole quota
+	upUID map[string]int
+	upIP  map[string]int
+
+	// Limits on uploads (0: the default below; tests set them small)
+	upPerUID  int           // uploads at once per person
+	upPerIP   int           // and per address (people behind one NAT share it)
+	upIdle    time.Duration // a silent connection ends after this
+	upGrace   time.Duration // the rate floor applies after this
+	upMinRate int64         // bytes a second, on average, an upload must keep up after upGrace
+}
+
+const (
+	defUpPerUID  = 2
+	defUpPerIP   = 6
+	defUpIdle    = 30 * time.Second
+	defUpGrace   = 20 * time.Second
+	defUpMinRate = 16 << 10 // a 100 MB file needs ~116 KB/s to finish within the 15 minutes anyway
+	upMaxTime    = 15 * time.Minute
+)
+
+func orDef[T int | int64 | time.Duration](v, def T) T {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// enter counts an upload in for uid and ip; false when either already has as many going as allowed.
+func (fs *fileStore) enter(uid, ip string) bool {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.upUID[uid] >= orDef(fs.upPerUID, defUpPerUID) || fs.upIP[ip] >= orDef(fs.upPerIP, defUpPerIP) {
+		return false
+	}
+	if fs.upUID == nil {
+		fs.upUID, fs.upIP = map[string]int{}, map[string]int{}
+	}
+	fs.upUID[uid]++
+	fs.upIP[ip]++
+	return true
+}
+
+// leave counts it out again (keys at 0 go, so the maps can't grow).
+func (fs *fileStore) leave(uid, ip string) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.upUID[uid]--; fs.upUID[uid] <= 0 {
+		delete(fs.upUID, uid)
+	}
+	if fs.upIP[ip]--; fs.upIP[ip] <= 0 {
+		delete(fs.upIP, ip)
+	}
+}
+
+var errSlowUpload = errors.New("too slow")
+
+// upReader reads an upload's body under a moving deadline: a connection silent for idle ends, so does one whose
+// average rate after grace is under minRate, and all of it within upMaxTime. Each of those would otherwise hold
+// its reservation (up to the largest file) for the whole 15 minutes.
+type upReader struct {
+	r               io.Reader
+	rc              *http.ResponseController
+	idle, grace     time.Duration
+	minRate         int64
+	start, end, nxt time.Time
+	n               int64
+}
+
+func (fs *fileStore) newUpReader(w http.ResponseWriter, r io.Reader) *upReader {
+	now := time.Now()
+	return &upReader{r: r, rc: http.NewResponseController(w), idle: orDef(fs.upIdle, defUpIdle), grace: orDef(fs.upGrace, defUpGrace),
+		minRate: orDef(fs.upMinRate, defUpMinRate), start: now, end: now.Add(upMaxTime)}
+}
+
+func (u *upReader) Read(p []byte) (int, error) {
+	now := time.Now()
+	if el := now.Sub(u.start); el > u.grace && float64(u.n) < float64(u.minRate)*el.Seconds() {
+		return 0, errSlowUpload
+	}
+	if !now.Before(u.nxt) { // the deadline moves now and then, not on every read
+		dl := now.Add(u.idle)
+		if dl.After(u.end) {
+			dl = u.end
+		}
+		_ = u.rc.SetReadDeadline(dl)
+		u.nxt = now.Add(u.idle / 4)
+	}
+	n, err := u.r.Read(p)
+	u.n += int64(n)
+	return n, err
 }
 
 const spaceMark = ".space"
@@ -162,7 +255,8 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file sharing isn't set up on this server", http.StatusNotFound)
 		return
 	}
-	if !s.authorized(r) {
+	uid, ok := s.tokenUID(r)
+	if !ok {
 		http.Error(w, "sign in first", http.StatusUnauthorized)
 		return
 	}
@@ -175,6 +269,13 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too big", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// A few uploads at once per person and per address, before anything is reserved
+	ip := requestIP(r)
+	if !fs.enter(uid, ip) {
+		http.Error(w, "too many uploads at once; wait for one to finish", http.StatusTooManyRequests)
+		return
+	}
+	defer fs.leave(uid, ip)
 	// Without a total limit, any signed-in app could fill the disk
 	want := r.ContentLength
 	if want < 0 {
@@ -213,9 +314,8 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	// A trickling upload can't hold its reserved space for ever
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Minute))
-	n, err := io.Copy(f, http.MaxBytesReader(w, r.Body, maxSize))
+	// A trickling or stalled upload can't hold its reserved space for long
+	n, err := io.Copy(f, http.MaxBytesReader(w, io.NopCloser(fs.newUpReader(w, r.Body)), maxSize))
 	f.Close()
 	if err != nil {
 		os.RemoveAll(dir)
@@ -223,6 +323,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kept = n
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{}) // all in: lifted (see bodyDeadline)
 	log.Printf("file %s/%s (%d KB)", id, name, n>>10)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"url": "/f/" + id + "/" + name, "size": n})
@@ -264,8 +365,22 @@ func (s *server) handleFile(w http.ResponseWriter, r *http.Request) {
 		disp = "inline"
 	}
 	w.Header().Set("Content-Disposition", disp+`; filename="`+parts[1]+`"`)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	http.ServeFile(w, r, path)
+	// ServeContent, not ServeFile: ServeFile redirects any path ending in /index.html to its folder (a 404 here), so
+	// a file shared under that name could never be fetched. The name "" keeps the Content-Type set above.
+	f, err := os.Open(path)
+	if err != nil {
+		w.Header().Del("Content-Disposition")
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		w.Header().Del("Content-Disposition")
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeContent(w, r, "", info.ModTime(), f)
 }
 
 // sweep removes files older than keep, every hour.

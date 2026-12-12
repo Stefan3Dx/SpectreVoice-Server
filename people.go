@@ -17,6 +17,7 @@ package main
 // pokes, whispers to the person and calls (hub.blocked, calls.go's callBlockedHook); the blocked person isn't told (their message is refused as "blocked").
 
 import (
+	"database/sql"
 	"sort"
 	"strings"
 	"time"
@@ -28,7 +29,8 @@ const (
 	peopleRate      = 5.0
 	peopleBurst     = 20.0
 	maxBlocks       = 1000
-	dmsUnreadCapped = 999 // a count shown as 999+ past this
+	maxDMReads      = 2000 // read marks kept per person
+	dmsUnreadCapped = 999  // a count shown as 999+ past this
 )
 
 func (st *store) migratePeople() error {
@@ -270,6 +272,25 @@ func (h *hub) peopleOp(ss *session, t string, m map[string]any) bool {
 			return true
 		}
 		conv := dmConv(ss.uid, with)
+		// Only for a conversation there is (or one already marked): made-up uids would each leave a row for ever.
+		// The newest message also caps the mark.
+		var had, newest sql.NullInt64
+		_ = st.db.QueryRow(`SELECT (SELECT last FROM dm_reads WHERE uid=? AND conv=?), (SELECT MAX(id) FROM messages WHERE conv=?)`, ss.uid, conv, conv).Scan(&had, &newest)
+		if !had.Valid {
+			if !newest.Valid {
+				ss.refuse(t, "bad", "bad conversation")
+				return true
+			}
+			var n int
+			_ = st.db.QueryRow(`SELECT COUNT(*) FROM dm_reads WHERE uid=?`, ss.uid).Scan(&n)
+			if n >= maxDMReads {
+				ss.refuse(t, "full", "too many conversations marked read")
+				return true
+			}
+		}
+		if newest.Valid {
+			id = min(id, newest.Int64)
+		}
 		if _, err := st.db.Exec(`INSERT INTO dm_reads(uid,conv,last) VALUES(?,?,?) ON CONFLICT(uid,conv) DO UPDATE SET last=MAX(last, excluded.last)`, ss.uid, conv, id); err != nil {
 			ss.refuse(t, "server", err.Error())
 			return true

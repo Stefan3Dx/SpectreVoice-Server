@@ -518,8 +518,11 @@ func (s *server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodHead:
 		show(http.StatusOK, "")
 	case http.MethodPost:
+		lift := bodyDeadline(w, r, bodyWait)
 		r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
-		if err := r.ParseForm(); err != nil {
+		err := r.ParseForm()
+		lift()
+		if err != nil {
 			show(http.StatusBadRequest, `<p class="err">Cererea nu a putut fi citită.</p>`)
 			return
 		}
