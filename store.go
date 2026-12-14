@@ -173,6 +173,13 @@ func (st *store) seen(uid, pub, name string) role {
 	return st.loadRole(uid)
 }
 
+// known: has uid signed in here before (a users row)? On a database error yes: a hiccup never turns people away.
+func (st *store) known(uid string) bool {
+	var n int
+	err := st.db.QueryRow(`SELECT 1 FROM users WHERE uid=?`, uid).Scan(&n)
+	return err == nil || !errors.Is(err, sql.ErrNoRows)
+}
+
 // loadRole reads a uid's role from the database again and keeps it in the cache: the role command (main.go)
 // writes it from another process while this one runs. On a database error the cached one stays.
 func (st *store) loadRole(uid string) role {

@@ -7,6 +7,7 @@ package main
 //
 //	-> {"t":"e2e-publish","rec":{"v":1,"uid","dev","ik","dk","ts","sig"}}   a device's key, signed by the identity
 //	<- {"t":"e2e-published","dev":…}                                       (everyone else: {"t":"e2e-changed","uid"})
+//	   or {"t":"error","op":"e2e-publish","why":"bad|old|rate|server"}     rate: over 1 a second (bursts of 5)
 //	-> {"t":"e2e-keys","uid":…}                                            oneself or someone of this server
 //	<- {"t":"e2e-keys","uid":…,"devices":[rec…]}
 //	-> {"t":"e2e-say","to":"u:<uid>","e":"<envelope JSON>","n":…}
@@ -42,6 +43,8 @@ var (
 	e2eSayBurst     float64 = 20
 	e2eKeysRate     float64 = 12
 	e2eKeysBurst    float64 = 30
+	e2ePubRate      float64 = 1 // e2e-publish: once per hello and on a key change; more is someone hammering
+	e2ePubBurst     float64 = 5
 	e2eDevPattern           = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	e2eMidPattern           = regexp.MustCompile(`^[A-Za-z0-9_-]{16,32}$`)
 	e2eSignedPrefix         = "spectrevoice-e2e-device-v1\n"
@@ -160,6 +163,12 @@ func (h *hub) e2eOp(ss *session, t string, m map[string]any) bool {
 }
 
 func (h *hub) e2ePublish(ss *session, m map[string]any) {
+	// Each one costs a signature check and store work under the store's lock, and a changed key a broadcast to the
+	// whole community (who all fetch the keys again)
+	if !h.staff(ss.uid) && !ss.e2ePub.take(e2ePubRate, e2ePubBurst) {
+		ss.refuse("e2e-publish", "rate", "slow down")
+		return
+	}
 	raw, _ := json.Marshal(m["rec"])
 	if len(raw) > e2eMaxRecord {
 		ss.refuse("e2e-publish", "bad", "too long")
@@ -284,6 +293,10 @@ func (st *store) e2ePut(r *e2eRecord, raw []byte, now, idle time.Time) (changed 
 	switch {
 	case err == nil && oldTS > r.TS:
 		return false, errE2eOlder
+	case err == nil && oldRec == string(raw):
+		// The same record again (the app republishes on each hello): only seen moves, nothing else to do
+		_, err = st.db.Exec(`UPDATE e2e_devices SET seen=? WHERE uid=? AND dev=?`, now.UnixMilli(), r.UID, r.Dev)
+		return false, err
 	case err == nil:
 		var old e2eRecord
 		_ = json.Unmarshal([]byte(oldRec), &old)

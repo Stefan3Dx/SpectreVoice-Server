@@ -17,6 +17,9 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -91,13 +94,42 @@ func verifyAuthSig(pub string, data, sig []byte) (string, error) {
 	return uidOf(der), nil
 }
 
-// secret is the server's own key for tokens, made once and kept in the data folder.
+// Reading secret.key again after an error that isn't "not there" (a backup or antivirus holding it on Windows).
+// Vars so tests can shorten them.
+var (
+	secretReadTries = 5
+	secretReadPause = 200 * time.Millisecond
+)
+
+// secret is the server's own key for tokens, made once and kept in the data folder. A new one is made only when
+// there is none, or the one there is too short to be a key (kept as secret.key.bad); one that can't be read is an
+// error, never replaced: a new key would sign everyone out and void every token and invite link.
 func loadSecret(dir string) ([]byte, error) {
 	f := filepath.Join(dir, "secret.key")
-	if b, err := os.ReadFile(f); err == nil && len(b) >= 32 {
-		return b, nil
+	var b []byte
+	var err error
+	for try := 1; ; try++ {
+		if b, err = os.ReadFile(f); err == nil || errors.Is(err, fs.ErrNotExist) || try >= secretReadTries {
+			break
+		}
+		time.Sleep(secretReadPause)
 	}
-	b := make([]byte, 32)
+	switch {
+	case err == nil && len(b) >= 32:
+		return b, nil
+	case err == nil:
+		bad := f + ".bad"
+		_ = os.Remove(bad) // an older one (Rename can't replace a file on every system)
+		if err := os.Rename(f, bad); err != nil {
+			return nil, fmt.Errorf("secret.key is unusable (%d bytes) and couldn't be put aside: %w", len(b), err)
+		}
+		log.Printf("secret.key was unusable (%d bytes, kept as secret.key.bad): made a new one; everyone signs in again and old invite links stop working", len(b))
+	case errors.Is(err, fs.ErrNotExist):
+		log.Printf("made a new secret.key in %s", dir)
+	default:
+		return nil, fmt.Errorf("reading %s: %w (fix access to the file; delete it only if everyone signing in again and old invite links stopping is acceptable)", f, err)
+	}
+	b = make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
 	}

@@ -16,8 +16,9 @@ package main
 //	<- {"t":"lei-log"}   (give_lei, administrator)   -> {"t":"lei-log","items":[{at,by,byName,to,toName,amount,reason,balance}]}
 //
 //	bus <- {"t":"lei","op":"daily","day":"YYYY-MM-DD","name"}   the day's bonus (max(100, 100-v)), once a day: "day"
-//	                                                            within a day of the server's (UTC) and after the last
-//	                                                            one ("d" in the purse)
+//	                                                            a date that is today in some time zone (from UTC's
+//	                                                            date 12 h ago to UTC's date 14 h ahead) and after the
+//	                                                            last one ("d" in the purse)
 //	bus <- {"t":"lei","op":"send","to","n","ref"}               a gift: 1..100000 Lei of one's own to another member,
 //	                                                            all or nothing, 10 a minute; the recipient's apps get
 //	                                                            {"t":"lei-got","from","n"}
@@ -101,6 +102,7 @@ const (
 )
 
 var (
+	leiNow         = time.Now // the daily bonus's clock (tests pin it)
 	leiSendRate    = 10
 	leiSendLimiter = &eventRate{got: map[string][]time.Time{}}
 )
@@ -116,10 +118,14 @@ func (b *bus) busLei(sp *busSpace, c *busClient, m map[string]any) {
 	switch op {
 	case "daily":
 		day, _ := m["day"].(string)
+		// Only a day that is today somewhere: local time is UTC-12 to UTC+14, so the earliest such date is
+		// UTC's 12 h ago and the latest UTC's 14 h ahead (two days, three between 10:00 and 12:00 UTC; was always
+		// three, the day before and after too, so one first day paid three bonuses)
 		d, err := time.Parse("2006-01-02", day)
-		now := time.Now().UTC()
-		today, _ := time.Parse("2006-01-02", now.Format("2006-01-02"))
-		if err != nil || d.Sub(today) > 24*time.Hour || today.Sub(d) > 24*time.Hour {
+		now := leiNow().UTC()
+		earliest, _ := time.Parse("2006-01-02", now.Add(-12*time.Hour).Format("2006-01-02"))
+		latest, _ := time.Parse("2006-01-02", now.Add(14*time.Hour).Format("2006-01-02"))
+		if err != nil || d.Before(earliest) || d.After(latest) {
 			refuse("day", "not today")
 			return
 		}

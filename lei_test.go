@@ -274,11 +274,14 @@ func TestOwnerGivesLeiToSelf(t *testing.T) {
 	}
 }
 
-// The day's bonus is the server's: once a day, a day within the server's.
+// The day's bonus is the server's: once a day, a day that is today in some time zone (TestDebug3LeiDailyWindow).
 func TestLeiDaily(t *testing.T) {
+	old := leiNow
+	defer func() { leiNow = old }()
+	now := time.Date(2026, 3, 10, 15, 0, 0, 0, time.UTC) // the window then: D and D+1
+	leiNow = func() time.Time { return now }
 	bt := newBusTest(t, nil, nil)
 	a := bt.dial("daily", "A")
-	now := time.Now().UTC()
 	day := func(d int) string { return now.AddDate(0, 0, d).Format("2006-01-02") }
 	daily := func(d string) []map[string]any {
 		return a.do(map[string]any{"t": "lei", "op": "daily", "day": d, "name": "  Ana  B ", "ref": "d1"})
@@ -293,7 +296,7 @@ func TestLeiDaily(t *testing.T) {
 	if e := mustRefuse(t, daily(day(0)), "lei", "once"); e["ref"] != "d1" {
 		t.Fatal(e)
 	}
-	mustRefuse(t, daily(day(-1)), "lei", "once")
+	mustRefuse(t, daily(day(-1)), "lei", "day") // was "once": the day before was always in the window
 	mustRefuse(t, daily(day(2)), "lei", "day")
 	mustRefuse(t, daily(day(-3)), "lei", "day")
 	mustRefuse(t, daily("tomorrow"), "lei", "day")

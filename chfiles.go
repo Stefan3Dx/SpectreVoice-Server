@@ -48,6 +48,9 @@ type channelFiles struct {
 	// pending: files still being uploaded (their row holds the reserved size): not listed, served or changed yet
 	pendMu  sync.Mutex
 	pending map[int64]bool
+	// up: the same caps chat-file uploads have (per person and address at once, stall and slow-rate cut); only its
+	// counters and limits are used (chfiles has no dir or quota of its own there)
+	up fileStore
 }
 
 func newChannelFiles(s *server, dir string) (*channelFiles, error) {
@@ -399,6 +402,14 @@ func (cf *channelFiles) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "too big", http.StatusRequestEntityTooLarge)
 		return
 	}
+	// A few uploads at once per person and per address, before anything is reserved: a few stalled uploads can't
+	// hold the community's whole space
+	ip := requestIP(r)
+	if !cf.up.enter(uid, ip) {
+		http.Error(w, "too many uploads at once; wait for one to finish", http.StatusTooManyRequests)
+		return
+	}
+	defer cf.up.leave(uid, ip)
 	cf.upMu.Lock()
 	left := lim.ChannelFilesMB<<20 - cf.used(comm)
 	var items int
@@ -446,15 +457,15 @@ func (cf *channelFiles) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	// A trickling upload can't hold its reserved space for ever
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(15 * time.Minute))
-	n, err := io.Copy(f, http.MaxBytesReader(w, r.Body, reserve))
+	// A trickling or stalled upload can't hold its reserved space for long (moving deadline, rate floor)
+	n, err := io.Copy(f, http.MaxBytesReader(w, io.NopCloser(cf.up.newUpReader(w, r.Body)), reserve))
 	f.Close()
 	if err != nil {
 		cf.removeTree(id)
 		http.Error(w, "upload failed: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{}) // all in: lifted (see bodyDeadline)
 	// The row may have gone meanwhile (its channel deleted, its uploader's account wiped): so does the file
 	up, err := cf.db.Exec(`UPDATE chfiles SET size=? WHERE id=?`, n, id)
 	if err == nil {

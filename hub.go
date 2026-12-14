@@ -5,6 +5,9 @@ package main
 //	-> {"t":"challenge","n":…}
 //	<- {"t":"hello","pub":…,"sig":…,"name":…,"client":"android/1.2.0","password":…}
 //	-> {"t":"welcome","sid":…,"uid":…,"token":…,"role":…,"server":{…},"channels":[…],"members":[…]}
+//	-> or {"t":"error","op":"hello","why":…,"message":…}: why is bad, auth, bot, name, password, banned, many, full,
+//	   or rate (too many first-time identities from one address lately: 30 an hour; invites, the server's
+//	   password, staff, bots and anyone seen here before don't count)
 //
 // After that, both ways (see the handlers below): join, say/history/dms/edit/unsay, relay, poke, state, name,
 // ch-save/ch-del/move (admins), rtc/ice (voice, voice.go). The server sends channel/channel-del,
@@ -92,10 +95,10 @@ type session struct {
 	sRefill    time.Time
 	// End-to-end encryption (e2e.go; its read loop only): budgets, and whether it published its device's key (an
 	// app that can encrypt never sends a private message in plaintext)
-	e2eSay, e2eKeys bucket
-	e2e             bool
-	drops           int
-	people          bucket // the member list, read markers, blocks (people.go; its read loop only)
+	e2eSay, e2eKeys, e2ePub bucket
+	e2e                     bool
+	drops                   int
+	people                  bucket // the member list, read markers, blocks (people.go; its read loop only)
 }
 
 type member struct {
@@ -509,6 +512,14 @@ func (h *hub) handle(w http.ResponseWriter, r *http.Request) {
 		if dropMember && !already && bot == nil {
 			_ = h.s.store.leave(spaceID, uid)
 		}
+	}
+	// A key never seen here, let in by nothing but being able to connect (no invite, no server password, not
+	// staff, not a bot): a few such first-time identities an hour per address, so a script can't mint unlimited
+	// users, members and member-list entries. Not given back on a later refusal: seen() writes the row below.
+	if inv == nil && !(needPass && passOK) && bot == nil && !rl.atLeast(roleAdmin) && !h.s.store.known(uid) && !h.gate.newcomer(ip) {
+		refund(false)
+		fail("rate", "too many new people from your address; try again later")
+		return
 	}
 	rl = h.s.store.seen(uid, hello.Pub, name)
 	_ = h.s.store.join(spaceID, uid)
@@ -1654,17 +1665,40 @@ func (ss *session) passTry() bool {
 	return true
 }
 
-// ipGate: per address, the handshakes still going and the sign-ins that failed lately.
+// ipGate: per address, the handshakes still going, the sign-ins that failed lately and the first-time identities
+// let in lately.
 type ipGate struct {
 	mu      sync.Mutex
 	pending map[string]int
 	fails   map[string][]time.Time
+	fresh   map[string][]time.Time
+	now     func() time.Time // the clock for fresh (nil: time.Now; tests move it)
 }
 
 const (
 	gatePending = 20 // unfinished handshakes from one address
 	gateFails   = 20 // failed sign-ins from one address in 10 minutes
 )
+
+// First-time identities (keys never seen here) one address may bring in per gateFreshWindow. Not lower: phones
+// behind a carrier's NAT and dorms share an address. Vars so tests can lower them.
+var (
+	gateFresh       = 30
+	gateFreshWindow = time.Hour
+)
+
+// initMaps: all the maps at once (none is ever nil after); g.mu held.
+func (g *ipGate) initMaps() {
+	if g.pending == nil {
+		g.pending = map[string]int{}
+	}
+	if g.fails == nil {
+		g.fails = map[string][]time.Time{}
+	}
+	if g.fresh == nil {
+		g.fresh = map[string][]time.Time{}
+	}
+}
 
 // gateFree: this machine itself (tests, local tools; behind the proxy the real address comes in its header)
 func gateFree(ip string) bool { return ip == "127.0.0.1" || ip == "::1" }
@@ -1675,9 +1709,7 @@ func (g *ipGate) begin(ip string) bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.pending == nil {
-		g.pending, g.fails = map[string]int{}, map[string][]time.Time{}
-	}
+	g.initMaps()
 	if g.pending[ip] >= gatePending || len(g.recent(ip)) >= gateFails {
 		return false
 	}
@@ -1704,9 +1736,7 @@ func (g *ipGate) failed(ip string) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.fails == nil {
-		g.pending, g.fails = map[string]int{}, map[string][]time.Time{}
-	}
+	g.initMaps()
 	g.fails[ip] = append(g.recent(ip), time.Now())
 	// Old addresses go (the map can't grow for ever)
 	if len(g.fails) > 10000 {
@@ -1731,6 +1761,51 @@ func (g *ipGate) recent(ip string) []time.Time {
 		return nil
 	}
 	g.fails[ip] = kept
+	return kept
+}
+
+// newcomer counts a first-time identity in for ip; false when ip already brought gateFresh in the last window.
+func (g *ipGate) newcomer(ip string) bool {
+	if gateFree(ip) {
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.initMaps()
+	if len(g.recentFresh(ip)) >= gateFresh {
+		return false
+	}
+	g.fresh[ip] = append(g.fresh[ip], g.clock())
+	// Old addresses go (the map can't grow for ever)
+	if len(g.fresh) > 10000 {
+		for k := range g.fresh {
+			g.recentFresh(k)
+		}
+	}
+	return true
+}
+
+func (g *ipGate) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+// recentFresh: ip's first-time identities within the window (an address with none goes); g.mu held.
+func (g *ipGate) recentFresh(ip string) []time.Time {
+	now := g.clock()
+	kept := g.fresh[ip][:0]
+	for _, t := range g.fresh[ip] {
+		if now.Sub(t) < gateFreshWindow {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) == 0 {
+		delete(g.fresh, ip)
+		return nil
+	}
+	g.fresh[ip] = kept
 	return kept
 }
 

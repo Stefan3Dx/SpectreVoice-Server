@@ -61,6 +61,9 @@ func refusal(c *tclient, op string) map[string]any {
 // Device keys: published only signed by the identity whose hash the uid is, for the device of the hello; newer
 // replaces older (an older one is refused); looked up only for oneself and people of this server; the others told.
 func TestE2EDeviceKeys(t *testing.T) {
+	old := e2ePubBurst
+	defer func() { e2ePubBurst = old }()
+	e2ePubBurst = 20 // several refusals in a row below; the budget itself: TestDebug3E2EPublishRate
 	_, hs := newTestServer(t, nil)
 	ka, kb := newKey(t), newKey(t)
 	a, _ := dialVWith(t, hs, ka, "Ana", map[string]any{"dev": "dev-a"})
