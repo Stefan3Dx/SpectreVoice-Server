@@ -102,6 +102,7 @@
  "errMuted": "Şu an buraya yazamazsın.",
  "errName": "Bir ad seç.",
  "errPassword": "Yanlış sunucu şifresi.",
+ "errSlow": "Biraz yavaşla.",
  "errRate": "Çok fazla mesaj, yavaşla.",
  "errRole": "Buna iznin yok.",
  "errServer": "Sunucu hatası.",

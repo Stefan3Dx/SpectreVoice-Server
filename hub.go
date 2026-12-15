@@ -1034,7 +1034,12 @@ func (h *hub) say(ss *session, t, to string, m map[string]any) {
 	// Each line is kept for ever and sent to a whole community: a budget per person, over all their sessions
 	// (limits.go); staff aren't limited, as with e2e-say
 	if !h.staff(ss.uid) && !h.chat.take(ss.uid, text) {
-		ss.refuse(t, "slow", "you're writing too fast, wait a moment")
+		// "n": the app's own id of the line, so it knows which one to send again (or put back in the box)
+		e := map[string]any{"t": "error", "op": t, "why": "slow", "message": "you're writing too fast, wait a moment"}
+		if n := str(m, "n"); n != "" {
+			e["n"] = clip(n, 64)
+		}
+		ss.send(e)
 		return
 	}
 	msg := &chatMsg{To: conv, From: ss.uid, Name: ss.name, Text: text, At: time.Now().UnixMilli()}

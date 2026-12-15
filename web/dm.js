@@ -94,6 +94,7 @@ on('app:welcome', async (m) => {
   for (const c of D.convs.values()) { c.items = []; c.loaded = false; c.seen.clear(); }
   D.people = !!m.server?.people;
   if (D.people) send({ t: 'blocks' });
+  dmsTries = 0;
   send({ t: 'dms' });
   if (D.open) { want(D.open); send({ t: 'history', to: 'u:' + D.open }); }
   tabs();
@@ -132,12 +133,19 @@ on('e2e-keys', async (m) => {
   if (D.open === uid) render();
 });
 on('e2e-changed', (m) => { D.devices.delete(m.uid); D.asked.delete(m.uid); if (D.open === m.uid) ask(m.uid); });
+let dmsTries = 0;
 on('error', (m) => {
   if (m.op === 'e2e-publish') { m.handled = true; console.warn('e2e: device key not published:', m.why); }
   if (m.op === 'e2e-keys') {
     m.handled = true;
     for (const uid of D.asked.keys()) { D.queue = D.queue.filter((o) => { if (o.peer === uid) dropPending(o); return o.peer !== uid; }); }
     D.asked.clear();
+  }
+  // The list of private chats is asked once a connection; past the server's small budget ("slow") it is asked
+  // again a moment later, quietly (3 times at most a connection)
+  if (m.op === 'dms' && (m.why === 'slow' || m.why === 'rate')) {
+    m.handled = true;
+    if (dmsTries < 3) { dmsTries++; setTimeout(() => send({ t: 'dms' }), 2000 * dmsTries); }
   }
   if (m.op === 'dm-read' || m.op === 'blocks' || ((m.op === 'block' || m.op === 'unblock') && m.why !== 'full')) m.handled = true;
   if ((m.op === 'e2e-say' || m.op === 'poke') && m.why === 'blocked') { m.handled = true; toast(t('dmBlocked'), true); }

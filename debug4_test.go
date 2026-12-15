@@ -312,6 +312,34 @@ func TestDebug4ChatRate(t *testing.T) {
 	}
 }
 
+// Debug 4 follow-up: a line refused "slow" names the app's own id ("n", as the echo does), so an app knows which
+// line to send again or put back in the box; one without an "n" is refused without it.
+func TestDebug4ChatSlowNamesTheLine(t *testing.T) {
+	_, hs := newTestServer(t, nil)
+	c, _ := dialV(t, hs, newKey(t), "Ana", "")
+	lc := "c:" + itoa(int(chanID(t, c.wel, "Lobby")))
+	for i := 0; i < int(chatBurst)+2; i++ {
+		c.send(map[string]any{"t": "say", "to": lc, "text": "line " + itoa(i), "n": "n" + itoa(i)})
+	}
+	c.send(map[string]any{"t": "say", "to": lc, "text": "no id"})
+	var got []any
+	sawNoID := false
+	for _, m := range d4Drain(t, c) {
+		if m["t"] != "error" || m["why"] != "slow" {
+			continue
+		}
+		if n, ok := m["n"]; ok {
+			got = append(got, n)
+		} else {
+			sawNoID = true
+		}
+	}
+	want := []any{"n" + itoa(int(chatBurst)), "n" + itoa(int(chatBurst)+1)}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] || !sawNoID {
+		t.Fatalf("refused n %v (want %v), one without n: %v", got, want, sawNoID)
+	}
+}
+
 // server-d2-2: mention pushes: one a recipient per sender within mentionCooldown however many lines name them, and
 // none to someone who blocked the sender.
 func TestDebug4MentionPushes(t *testing.T) {

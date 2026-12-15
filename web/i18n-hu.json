@@ -102,6 +102,7 @@
  "errMuted": "Most nem írhatsz ide.",
  "errName": "Válassz nevet.",
  "errPassword": "Hibás szerverjelszó.",
+ "errSlow": "Kicsit lassabban.",
  "errRate": "Túl sok üzenet, lassabban.",
  "errRole": "Ehhez nincs jogod.",
  "errServer": "Szerverhiba.",

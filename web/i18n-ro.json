@@ -102,6 +102,7 @@
  "errMuted": "Nu poți scrie aici acum.",
  "errName": "Alege un nume.",
  "errPassword": "Parola serverului e greșită.",
+ "errSlow": "Mai încet puțin.",
  "errRate": "Prea multe mesaje, mai încet.",
  "errRole": "Nu ai voie.",
  "errServer": "Eroare pe server.",

@@ -181,3 +181,26 @@ func TestWebChatE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Debug 4 follow-up: the web chat's answer to a line refused "slow" (web/e2e/slow.js): only that line comes off
+// (the refusal's "n") and its words go back in the box after what is already there (before: dropped when the box
+// wasn't empty), with the translated toast.
+func TestWebSlowE2E(t *testing.T) {
+	if os.Getenv("SV_WEB_E2E") != "1" {
+		t.Skip("set SV_WEB_E2E=1 (needs node, playwright and its Chromium)")
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Fatal("node not found")
+	}
+	oldBurst, oldRate := chatBurst, chatRate
+	chatBurst, chatRate = 1, 1.0/60
+	t.Cleanup(func() { chatBurst, chatRate = oldBurst, oldRate })
+	s, hs := newTestServer(t, nil)
+	t.Cleanup(s.bus.conns.Wait)
+	cmd := exec.Command("node", "web/e2e/slow.js", hs.URL)
+	cmd.Stderr = &testWriter{t}
+	out, err := cmd.Output()
+	if err != nil || !strings.Contains(string(out), "OK") {
+		t.Fatalf("slow.js: %v, out %q", err, out)
+	}
+}

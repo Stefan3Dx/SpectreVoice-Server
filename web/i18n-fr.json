@@ -102,6 +102,7 @@
  "errMuted": "Tu ne peux pas écrire ici pour l'instant.",
  "errName": "Choisis un nom.",
  "errPassword": "Mauvais mot de passe du serveur.",
+ "errSlow": "Ralentis un peu.",
  "errRate": "Trop de messages, ralentis.",
  "errRole": "Tu n'as pas le droit.",
  "errServer": "Erreur du serveur.",

@@ -594,16 +594,30 @@ $('tabComm').onclick = () => openConv(SERVER_CHAT);
 
 on('msg', message);
 on('history', history);
-// A refused line: the ones waiting to be sent come off (the toast says why); refused for writing too fast
-// ("slow"), the words go back in the box when it's empty, so nothing typed is lost
+// A refused line: the ones waiting to be sent come off (the toast says why). Refused for writing too fast
+// ("slow", the server's chat budget): only that line (its "n"; an older server names none: all waiting ones) comes
+// off and its words go back in the box, after what is there already, so nothing typed is lost
 on('error', (m) => {
   if (m.op !== 'say') return;
-  const c = S.chat.get(S.cur);
-  if (!c) return;
-  const lost = c.items.filter((x) => x.pending);
-  c.items = c.items.filter((x) => !x.pending);
+  let lost = [];
+  if (m.why === 'slow' && m.n) {
+    for (const c of S.chat.values()) {
+      const i = c.items.findIndex((x) => x.pending && x.n === m.n);
+      if (i >= 0) lost = c.items.splice(i, 1);
+    }
+  } else {
+    const c = S.chat.get(S.cur);
+    if (!c) return;
+    lost = c.items.filter((x) => x.pending);
+    c.items = c.items.filter((x) => !x.pending);
+  }
   renderChat();
-  if (m.why === 'slow' && lost.length && !$('say').value) $('say').value = lost.map((x) => x.text).join('\n');
+  if (m.why === 'slow' && lost.length) {
+    const box = $('say');
+    // (the box is one line: the words are joined by spaces)
+    const words = lost.map((x) => x.text).join(' ');
+    box.value = box.value ? box.value + ' ' + words : words;
+  }
 });
 
 on('app:welcome', () => { S.unread.clear(); updateUnread(); });

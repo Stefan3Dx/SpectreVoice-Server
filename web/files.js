@@ -131,7 +131,7 @@ on('error', (m) => {
   if (!String(m.op || '').startsWith('cf-')) return;
   m.handled = true;
   F.loading = false;
-  toast(({ role: t('notYours'), full: t('spaceFull'), bad: t('badName') }[m.why]) || m.message || m.why, true);
+  toast(({ role: t('notYours'), full: t('spaceFull'), bad: t('badName'), slow: t('errSlow') }[m.why]) || m.message || m.why, true);
   render();
 });
 on('app:render', tabs);
