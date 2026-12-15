@@ -218,8 +218,7 @@ func (v *voice) open(ss *session) (*voicePeer, error) {
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		switch st {
 		case webrtc.PeerConnectionStateFailed:
-			log.Printf("voice %d: connection failed", ss.sid)
-			v.reset(p)
+			v.failed(p)
 		case webrtc.PeerConnectionStateClosed:
 			// Closed from the app's side (DTLS close): a dead peer isn't kept, and the others stop getting its voice
 			if v.peer(ss.sid) == p {
@@ -659,6 +658,19 @@ func (v *voice) negotiate(p *voicePeer) {
 		return
 	}
 	p.ss.send(map[string]any{"t": "rtc", "type": "offer", "sdp": p.pc.LocalDescription().SDP, "keep": true})
+}
+
+// failed: the connection p failed. Only the app's current one is reset: an older one (its app has already made a
+// new connection, which replaced it) fails late, up to half a minute after the app moved on, and an rtc-reset then
+// would break the new connection that works ("Crash on voice resume": the voice came back only a minute later).
+func (v *voice) failed(p *voicePeer) {
+	if v.peer(p.ss.sid) != p {
+		log.Printf("voice %d: an old connection failed (already replaced)", p.ss.sid)
+		_ = p.pc.Close()
+		return
+	}
+	log.Printf("voice %d: connection failed", p.ss.sid)
+	v.reset(p)
 }
 
 // reset drops a broken voice connection; the app makes a new one.

@@ -331,6 +331,11 @@ type voiceClient struct {
 }
 
 func newVoiceClient(t *testing.T, c *tclient) *voiceClient {
+	return newVoiceClientWith(t, c, nil)
+}
+
+// newVoiceClientWith: ready (if given) runs with the client made, before its offer goes out.
+func newVoiceClientWith(t *testing.T, c *tclient, ready func(*voiceClient)) *voiceClient {
 	m := &webrtc.MediaEngine{}
 	if err := m.RegisterDefaultCodecs(); err != nil {
 		t.Fatal(err)
@@ -366,6 +371,9 @@ func newVoiceClient(t *testing.T, c *tclient) *voiceClient {
 		j := ic.ToJSON()
 		c.send(map[string]any{"t": "ice", "c": j.Candidate, "mid": *j.SDPMid, "mline": *j.SDPMLineIndex})
 	})
+	if ready != nil {
+		ready(vc)
+	}
 	offer, _ := pc.CreateOffer(nil)
 	_ = pc.SetLocalDescription(offer)
 	c.send(map[string]any{"t": "rtc", "type": "offer", "sdp": offer.SDP})
