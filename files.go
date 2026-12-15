@@ -34,6 +34,9 @@ type fileStore struct {
 	reserved  int64 // bytes promised to uploads still going
 	spaceUsed map[string]int64
 	spaceRes  map[string]int64
+	// uploading: the folders (ids) of uploads still going: their bytes are in reserved (then in used, by done), so
+	// recount leaves them out
+	uploading map[string]bool
 
 	// Uploads going on per person and per address: a few stalled uploads can't hold the whole quota
 	upUID map[string]int
@@ -130,52 +133,64 @@ func (u *upReader) Read(p []byte) (int, error) {
 
 const spaceMark = ".space"
 
-// diskUsage adds up the shared files' sizes.
-func (fs *fileStore) diskUsage() int64 {
+// usage adds up, in one walk, the shared files' sizes (all of them) and each space's (by the mark in each upload's
+// folder; "" for files without one), leaving out the upload folders in skip.
+func (fs *fileStore) usage(skip map[string]bool) (int64, map[string]int64) {
 	var n int64
-	_ = filepath.WalkDir(fs.dir, func(_ string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && d.Name() != spaceMark { // the marks aren't files people shared
-			if info, err := d.Info(); err == nil {
-				n += info.Size()
+	per := map[string]int64{}
+	spaceOf := map[string]string{} // an upload's folder: its space
+	_ = filepath.WalkDir(fs.dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		parent := filepath.Dir(p)
+		top := filepath.Clean(parent) == filepath.Clean(fs.dir)
+		if d.IsDir() {
+			if top && skip[d.Name()] {
+				return filepath.SkipDir // still being uploaded: in reserved
 			}
+			if top && hexID.MatchString(d.Name()) {
+				space := ""
+				if b, err := os.ReadFile(filepath.Join(p, spaceMark)); err == nil {
+					space = string(b)
+				}
+				spaceOf[p] = space
+			}
+			return nil
+		}
+		if d.Name() == spaceMark { // the marks aren't files people shared
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		n += info.Size()
+		if space, ok := spaceOf[parent]; ok {
+			per[space] += info.Size()
 		}
 		return nil
 	})
-	return n
+	return n, per
 }
 
-// spaceUsage adds up each space's files (by the mark in each file's folder; "" for files without one).
-func (fs *fileStore) spaceUsage() map[string]int64 {
-	out := map[string]int64{}
-	entries, _ := os.ReadDir(fs.dir)
-	for _, e := range entries {
-		if !e.IsDir() || !hexID.MatchString(e.Name()) {
-			continue
-		}
-		dir := filepath.Join(fs.dir, e.Name())
-		space := ""
-		if b, err := os.ReadFile(filepath.Join(dir, spaceMark)); err == nil {
-			space = string(b)
-		}
-		files, _ := os.ReadDir(dir)
-		for _, f := range files {
-			if info, err := f.Info(); err == nil && !f.IsDir() && f.Name() != spaceMark {
-				out[space] += info.Size()
-			}
-		}
-	}
-	return out
-}
-
-// recount sets used from what's really on disk (uploads still going may be counted once too much until the
-// next count, which only errs on the safe side).
+// recount sets used from what's really on disk, without the uploads still going (they're in reserved, and done
+// adds what they keep): with fs.mu held through the walk, an upload can't end (done) between the walk and the
+// totals, so nothing is counted twice or lost.
 func (fs *fileStore) recount() {
-	n := fs.diskUsage()
-	per := fs.spaceUsage()
 	fs.mu.Lock()
-	fs.used = n
-	fs.spaceUsed = per
-	fs.mu.Unlock()
+	defer fs.mu.Unlock()
+	fs.used, fs.spaceUsed = fs.usage(fs.uploading)
+}
+
+// begin marks upload folder id as being written (recount leaves it out until done).
+func (fs *fileStore) begin(id string) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.uploading == nil {
+		fs.uploading = map[string]bool{}
+	}
+	fs.uploading[id] = true
 }
 
 // reserve promises an upload n bytes of the quota (and of its space's); false when they don't fit.
@@ -199,14 +214,22 @@ func (fs *fileStore) reserve(space string, n int64) bool {
 	return true
 }
 
-// done ends an upload's reservation; kept is how many bytes it really left on disk.
-func (fs *fileStore) done(space string, reserved, kept int64) {
+// done ends an upload's reservation (its folder id, "" when it made none); kept is how many bytes it really left on
+// disk. In the same step it stops being left out of recount.
+func (fs *fileStore) done(id, space string, reserved, kept int64) {
 	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.spaceUsed == nil {
+		fs.spaceUsed = map[string]int64{}
+	}
+	if fs.spaceRes == nil {
+		fs.spaceRes = map[string]int64{}
+	}
 	fs.reserved -= reserved
 	fs.used += kept
 	fs.spaceRes[space] -= reserved
 	fs.spaceUsed[space] += kept
-	fs.mu.Unlock()
+	delete(fs.uploading, id)
 }
 
 var safeName = regexp.MustCompile(`[^A-Za-z0-9._ ()\-\[\]]+`)
@@ -291,15 +314,17 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the server's space for files is full", http.StatusInsufficientStorage)
 		return
 	}
-	kept := int64(0)
-	defer func() { fs.done(space, want, kept) }()
+	kept, id := int64(0), ""
+	defer func() { fs.done(id, space, want, kept) }()
 	name := cleanFileName(r.URL.Query().Get("name"))
 	idb := make([]byte, 16)
 	if _, err := rand.Read(idb); err != nil {
 		http.Error(w, "no randomness", 500)
 		return
 	}
-	id := hex.EncodeToString(idb)
+	id = hex.EncodeToString(idb)
+	fs.begin(id) // before anything is on disk: a recount meanwhile leaves it out (it's in reserved)
+
 	dir := filepath.Join(fs.dir, id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		http.Error(w, err.Error(), 500)

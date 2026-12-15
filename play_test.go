@@ -67,6 +67,8 @@ func testPlayVerifier(t *testing.T, google *httptest.Server, dir string) *playVe
 }
 
 func TestBusPlay(t *testing.T) {
+	defer func(r float64) { playRate = r }(playRate)
+	playRate = 100 // one person's many cases below, one after the other; the budget itself: TestDebug4PlayBudget
 	me, other := newUID(t), newUID(t)
 	acc := playAccountID(me)
 	google, calls := fakeGoogle(t, map[string]string{

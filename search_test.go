@@ -9,6 +9,8 @@ import (
 // conversation at once with "*", case-insensitive with % and _ taken literally, paged by "before", 2–64 characters,
 // rate-limited.
 func TestSearch(t *testing.T) {
+	defer func(b float64) { chatBurst = b }(chatBurst)
+	chatBurst = 1000 // 60 lines at once below, to page through; the chat budget itself: TestDebug4ChatRate
 	_, hs := newTestServer(t, nil)
 	a, _ := dialV(t, hs, newKey(t), "Ana", "")
 	b, _ := dialV(t, hs, newKey(t), "Bogdan", "")

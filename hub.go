@@ -24,6 +24,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,6 +50,8 @@ var (
 	helloTimeout           = 15 * time.Second
 	// One person's connections at once (a PC, a phone, a tablet); admins aren't counted
 	maxSessionsPerUID = 3
+	// The "dms" list a session may ask for: two a second, bursts of five
+	dmsRate, dmsBurst = 2.0, 5.0
 )
 
 type session struct {
@@ -99,6 +102,11 @@ type session struct {
 	e2e                     bool
 	drops                   int
 	people                  bucket // the member list, read markers, blocks (people.go; its read loop only)
+	dmsB                    bucket // the private conversations list ("dms"; its read loop only)
+	small                   bucket // name, state, event-rsvp (limits.go; its read loop only)
+	cfMkdir                 bucket // new channel-file folders (chfiles.go; its read loop only)
+	// A member update held back by the small budget is on its way (state; h.mu held)
+	memberPending bool
 }
 
 type member struct {
@@ -243,6 +251,8 @@ type hub struct {
 	// One ch-save or ch-del at a time: each lets go of mu for the database (and a password's hashing), and
 	// mustn't undo the other. Taken before mu, never while holding it
 	chanMu sync.Mutex
+	// Each person's budget for chat lines kept (limits.go)
+	chat chatLimiter
 }
 
 func newHub(s *server) (*hub, error) {
@@ -302,6 +312,23 @@ func (h *hub) toComm(comm int64, v any) {
 func (h *hub) memberChanged(ss *session) {
 	h.toComm(ss.comm, map[string]any{"t": "member", "m": ss.member()})
 	h.channelsChanged() // a channel may have changed: the streams watched follow (watchch.go)
+}
+
+// memberLater sends ss's member update once, a moment from now (what it is then), unless one is on its way already;
+// h.mu held. For updates past the small budget (state): coalesced, never lost.
+func (h *hub) memberLater(ss *session) {
+	if ss.memberPending {
+		return
+	}
+	ss.memberPending = true
+	time.AfterFunc(time.Duration(float64(time.Second)/smallOpRate), func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		ss.memberPending = false
+		if h.sessions[ss.sid] == ss {
+			h.memberChanged(ss)
+		}
+	})
 }
 
 // defaultChannel is where a newcomer to comm lands; h.mu held.
@@ -699,6 +726,11 @@ func (h *hub) dispatch(ss *session, t string, m map[string]any) {
 	case "search":
 		h.search(ss, m)
 	case "dms":
+		// Its own budget (an app asks once a connection, and after a reconnect): a flood can't keep the database busy
+		if !h.staff(ss.uid) && !ss.dmsB.take(dmsRate, dmsBurst) {
+			ss.refuse(t, "slow", "slow down")
+			return
+		}
 		list, err := h.s.store.dms(ss.uid, 100)
 		if err != nil {
 			ss.refuse(t, "server", err.Error())
@@ -712,6 +744,7 @@ func (h *hub) dispatch(ss *session, t string, m map[string]any) {
 		h.poke(ss, str(m, "uid"), str(m, "text"))
 	case "state":
 		h.mu.Lock()
+		was := [...]any{ss.mic, ss.snd, ss.away, ss.awayMsg, ss.rtt, ss.loss, ss.talk}
 		if v, ok := boolOf(m, "mic"); ok {
 			ss.mic = v
 		}
@@ -734,12 +767,30 @@ func (h *hub) dispatch(ss *session, t string, m map[string]any) {
 		if ss.mic && ss.talk {
 			ss.talk = false
 		}
-		h.memberChanged(ss)
+		// Told to everyone only when something changed, and within the small budget; past it the update is held
+		// and sent once a moment later (never refused: the server must end up with the app's real state)
+		if was != [...]any{ss.mic, ss.snd, ss.away, ss.awayMsg, ss.rtt, ss.loss, ss.talk} {
+			if h.staff(ss.uid) || ss.small.take(smallOpRate, smallOpBurst) {
+				h.memberChanged(ss)
+			} else {
+				h.memberLater(ss)
+			}
+		}
 		h.mu.Unlock()
 	case "name":
 		n := cleanName(str(m, "name"))
 		if n == "" {
 			ss.refuse(t, "name", "choose a name")
+			return
+		}
+		h.mu.Lock()
+		same := ss.name == n
+		h.mu.Unlock()
+		if same {
+			return // nothing changes: nothing written, nobody told
+		}
+		if !h.staff(ss.uid) && !ss.small.take(smallOpRate, smallOpBurst) {
+			ss.refuse(t, "slow", "slow down")
 			return
 		}
 		h.mu.Lock()
@@ -980,7 +1031,14 @@ func (h *hub) say(ss *session, t, to string, m map[string]any) {
 		ss.refuse(t, "bad", "empty or too long")
 		return
 	}
+	// Each line is kept for ever and sent to a whole community: a budget per person, over all their sessions
+	// (limits.go); staff aren't limited, as with e2e-say
+	if !h.staff(ss.uid) && !h.chat.take(ss.uid, text) {
+		ss.refuse(t, "slow", "you're writing too fast, wait a moment")
+		return
+	}
 	msg := &chatMsg{To: conv, From: ss.uid, Name: ss.name, Text: text, At: time.Now().UnixMilli()}
+
 	if err := h.s.store.addMessage(msg); err != nil {
 		log.Printf("chat: %v", err)
 		ss.refuse(t, "server", "not saved")
@@ -1594,20 +1652,22 @@ func (h *hub) whisper(ss *session, m map[string]any) {
 	}
 	h.mu.Lock()
 	if on {
-		// A channel one may not hear (locked, not in it) isn't whispered to, unless an admin
+		// A channel one may not hear (locked, not in it) isn't whispered to, unless an admin; nor one they are
+		// banned from (the rule join and move keep): a whisper is no way back into it
 		kept := chs[:0]
 		for _, c := range chs {
-			if h.chans[c] != nil && h.chans[c].Comm == ss.comm && (h.chans[c].pass == "" || ss.ch == c || h.may(ss, pBypassLocks)) {
+			if h.chans[c] != nil && h.chans[c].Comm == ss.comm && (h.chans[c].pass == "" || ss.ch == c || h.may(ss, pBypassLocks)) && !h.whisperBanned(ss, c) {
 				kept = append(kept, c)
 			}
 		}
 		chs = kept
 	}
 	if on {
-		// Only people in the same community, and not where one blocked the other (people.go)
+		// Only people in the same community, not where one blocked the other (people.go), and not people sitting in
+		// a channel the whisperer is banned from
 		kept := sids[:0]
 		for _, sid := range sids {
-			if o := h.sessions[sid]; o != nil && o.comm == ss.comm && (o.uid == ss.uid || !blk[o.uid]) {
+			if o := h.sessions[sid]; o != nil && o.comm == ss.comm && (o.uid == ss.uid || (!blk[o.uid] && !h.whisperBanned(ss, o.ch))) {
 				kept = append(kept, sid)
 			}
 		}
@@ -1624,7 +1684,39 @@ func (h *hub) whisper(ss *session, m map[string]any) {
 	}
 }
 
+// whisperBanned: ss may not whisper into channel ch (0: none), being banned from it, as join and move refuse; h.mu
+// held (the bans are in memory).
+func (h *hub) whisperBanned(ss *session, ch int64) bool {
+	return ch != 0 && h.s.mods != nil && h.s.mods.channelBanned(ss.uid, ch) && !h.may(ss, pChannelBan)
+}
+
+// unwhisperBanned takes channel ch, and the sessions sitting in it, out of the whispers of uid's sessions now banned
+// from it; h.mu held. True when a whisper changed (the voice must sync all).
+func (h *hub) unwhisperBanned(uid string, ch int64) bool {
+	changed := false
+	for _, o := range h.sessions {
+		if o.uid != uid || !o.whispering || !h.whisperBanned(o, ch) {
+			continue
+		}
+		chs := slices.DeleteFunc(slices.Clone(o.whisperCh), func(c int64) bool { return c == ch })
+		sids := slices.DeleteFunc(slices.Clone(o.whisperTo), func(sid int) bool {
+			t := h.sessions[sid]
+			return t != nil && t.uid != uid && t.ch == ch
+		})
+		if len(chs) == len(o.whisperCh) && len(sids) == len(o.whisperTo) {
+			continue
+		}
+		// Left on even with nothing left to whisper to (heard by nobody, as whisper() does when every target is
+		// dropped): turned off here, the voice would go to their own channel while they still hold the whisper key
+		o.whisperCh, o.whisperTo = chs, sids
+		h.memberChanged(o)
+		changed = true
+	}
+	return changed
+}
+
 func equalInts(a, b []int) bool {
+
 	if len(a) != len(b) {
 		return false
 	}

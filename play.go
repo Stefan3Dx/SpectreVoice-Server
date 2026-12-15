@@ -7,7 +7,7 @@ package main
 //
 //	<- {"t":"play","product":"donate_5","token":"<purchaseToken>","name":"<name>"}
 //	-> {"t":"play","ok":true,"token":…,"product":…}                      written (or already written before)
-//	-> {"t":"play","ok":false,"token":…,"why":"off|auth|product|bad|pending|account|google|full|gone","message":…}
+//	-> {"t":"play","ok":false,"token":…,"why":"off|auth|product|bad|pending|account|google|full|gone|busy|rate","message":…}
 //
 // The app sets obfuscatedAccountId = hex(sha256(uid)) when it buys, so a token can only be counted for the
 // identity that paid. Only signed-in apps (auth.go) may hand in a token.
@@ -62,6 +62,106 @@ type playVerifier struct {
 	seenFile string          // orders already counted, kept across restarts ("" in memory only)
 	seen     map[string]bool // orderId (or the token when Google gives none)
 	inflight map[string]bool // being written right now (the same token handed in twice at once counts once)
+
+	// What one member can make the server ask Google (each ask is an HTTPS request on the server's quota): one ask
+	// at a time per person, playRate a minute each, playConcurrent at once in all, and a token Google said no to
+	// answered from memory for playNegTTL (by sha256 of product and token).
+	gateMu  sync.Mutex
+	asking  map[string]bool        // uid: an ask of theirs is on its way
+	rate    map[string]*callBucket // uid: asks left (a minute)
+	running int                    // asks on their way, all together
+	refused map[[32]byte]time.Time // product+token Google refused (400/404/410), until when
+}
+
+// Vars so tests can change them.
+var (
+	playRate       = 3.0 // asks a minute per person (and a burst of as many: a retry after a network failure passes)
+	playConcurrent = 8
+	playNegTTL     = 10 * time.Minute
+	playNegMax     = 2000
+)
+
+// playHTTPError: Google answered, with this status.
+type playHTTPError struct {
+	status int
+	msg    string
+}
+
+func (e *playHTTPError) Error() string { return e.msg }
+
+// definitive: a status that won't change if asked again soon (the token is bad), so it is remembered.
+func (e *playHTTPError) definitive() bool {
+	return e.status == http.StatusBadRequest || e.status == http.StatusNotFound || e.status == http.StatusGone
+}
+
+func playKey(product, token string) [32]byte { return sha256.Sum256([]byte(product + "\x00" + token)) }
+
+// admit: may uid ask Google about product/token now? "" yes (then release must follow), else the why to answer.
+func (p *playVerifier) admit(uid, product, token string) string {
+	now := time.Now()
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	if p.asking == nil {
+		p.asking, p.rate, p.refused = map[string]bool{}, map[string]*callBucket{}, map[[32]byte]time.Time{}
+	}
+	if until, ok := p.refused[playKey(product, token)]; ok {
+		if now.Before(until) {
+			return "google"
+		}
+		delete(p.refused, playKey(product, token))
+	}
+	if p.asking[uid] || p.running >= playConcurrent {
+		return "busy"
+	}
+	if len(p.rate) > chatPruneAt {
+		for k, b := range p.rate {
+			if !p.asking[k] && b.tokens+now.Sub(b.at).Minutes()*playRate >= playRate {
+				delete(p.rate, k)
+			}
+		}
+	}
+	b := p.rate[uid]
+	if b == nil {
+		b = &callBucket{tokens: playRate, at: now}
+		p.rate[uid] = b
+	}
+	b.tokens = min(playRate, b.tokens+now.Sub(b.at).Minutes()*playRate)
+	b.at = now
+	if b.tokens < 1 {
+		return "rate"
+	}
+	b.tokens--
+	p.asking[uid] = true
+	p.running++
+	return ""
+}
+
+// release ends uid's ask; err is what the lookup gave (a definitive refusal from Google is remembered).
+func (p *playVerifier) release(uid, product, token string, err error) {
+	now := time.Now()
+	p.gateMu.Lock()
+	defer p.gateMu.Unlock()
+	delete(p.asking, uid)
+	p.running--
+	var he *playHTTPError
+	if !errors.As(err, &he) || !he.definitive() {
+		return
+	}
+	if len(p.refused) >= playNegMax {
+		var oldK [32]byte
+		var oldT time.Time
+		for k, t := range p.refused {
+			if !now.Before(t) {
+				delete(p.refused, k)
+			} else if oldT.IsZero() || t.Before(oldT) {
+				oldK, oldT = k, t
+			}
+		}
+		if len(p.refused) >= playNegMax {
+			delete(p.refused, oldK)
+		}
+	}
+	p.refused[playKey(product, token)] = now.Add(playNegTTL)
 }
 
 type playAccount struct {
@@ -169,7 +269,7 @@ func (p *playVerifier) lookup(product, token string) (*playPurchase, error) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("google: %s %s", resp.Status, bytes.TrimSpace(body[:min(len(body), 200)]))
+		return nil, &playHTTPError{status: resp.StatusCode, msg: fmt.Sprintf("google: %s %s", resp.Status, bytes.TrimSpace(body[:min(len(body), 200)]))}
 	}
 	var pp playPurchase
 	if err := json.Unmarshal(body, &pp); err != nil || pp.PurchaseState == nil {
@@ -211,37 +311,65 @@ func playAccountID(uid string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// play checks a purchase the app made and writes the donation (see the top of the file). Runs on its own
-// goroutine: Google takes a moment to answer.
-func (b *bus) play(sp *busSpace, c *busClient, m map[string]any) {
+// playAnswer sends c the answer to a play message.
+func playAnswer(c *busClient, m map[string]any, ok bool, why, msg string) {
+	product, _ := m["product"].(string)
+	token, _ := m["token"].(string)
+	r := map[string]any{"t": "play", "ok": ok, "token": token, "product": product}
+	if !ok {
+		r["why"], r["message"] = why, msg
+	}
+	c.send(r)
+}
+
+// playAdmit runs a play message's cheap checks and its budget (playVerifier.admit) on the bus's read loop, answering
+// a refusal there: only an admitted one starts a goroutine and a request to Google. The verifier when admitted.
+func (b *bus) playAdmit(c *busClient, m map[string]any) *playVerifier {
+	product, _ := m["product"].(string)
+	token, _ := m["token"].(string)
+	b.mu.Lock()
+	p := b.playV
+	b.mu.Unlock()
+	_, known := playProducts[product]
+	switch {
+	case p == nil:
+		playAnswer(c, m, false, "off", "this server doesn't take Google Play donations")
+		return nil
+	case !c.authed:
+		playAnswer(c, m, false, "auth", "sign in first")
+		return nil
+	case !known:
+		playAnswer(c, m, false, "product", "unknown product")
+		return nil
+	case !playTokenRe.MatchString(token) || !safeID.MatchString(c.uid):
+		playAnswer(c, m, false, "bad", "bad token")
+		return nil
+	}
+	switch why := p.admit(c.uid, product, token); why {
+	case "":
+		return p
+	case "google":
+		playAnswer(c, m, false, "google", "Google didn't confirm the purchase, try again later")
+	case "rate":
+		playAnswer(c, m, false, "rate", "too many at once, try again in a minute")
+	default:
+		playAnswer(c, m, false, "busy", "busy, try again in a moment")
+	}
+	return nil
+}
+
+// play checks a purchase the app made and writes the donation (see the top of the file), once playAdmit let it
+// in. Runs on its own goroutine: Google takes a moment to answer.
+func (b *bus) play(sp *busSpace, c *busClient, m map[string]any, p *playVerifier) {
 	product, _ := m["product"].(string)
 	token, _ := m["token"].(string)
 	name, _ := m["name"].(string)
-	answer := func(ok bool, why, msg string) {
-		r := map[string]any{"t": "play", "ok": ok, "token": token, "product": product}
-		if !ok {
-			r["why"], r["message"] = why, msg
-		}
-		c.send(r)
-	}
-	p := b.playV
-	eur, known := playProducts[product]
-	switch {
-	case p == nil:
-		answer(false, "off", "this server doesn't take Google Play donations")
-		return
-	case !c.authed:
-		answer(false, "auth", "sign in first")
-		return
-	case !known:
-		answer(false, "product", "unknown product")
-		return
-	case !playTokenRe.MatchString(token) || !safeID.MatchString(c.uid):
-		answer(false, "bad", "bad token")
-		return
-	}
+	answer := func(ok bool, why, msg string) { playAnswer(c, m, ok, why, msg) }
+	eur := playProducts[product]
 	pp, err := p.lookup(product, token)
+	p.release(c.uid, product, token, err)
 	if err != nil {
+
 		log.Printf("play: %s %s: %v", c.uid, product, err)
 		answer(false, "google", "Google didn't confirm the purchase, try again later")
 		return

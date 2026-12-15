@@ -65,8 +65,41 @@ CREATE INDEX IF NOT EXISTS chfiles_comm ON chfiles(comm);`)
 		return nil, err
 	}
 	cf := &channelFiles{s: s, dir: dir, db: s.store.db, pending: map[int64]bool{}}
+	cf.sweepOrphans()
 	cf.sweepPartial()
 	return cf, nil
+}
+
+// sweepOrphans removes, at start, rows whose folder is gone (left by a folder deleted while an upload went into it,
+// before cf-del and the upload shared upMu): never listed, yet counted in the community's space. Their blobs too;
+// again until none is left (an orphan folder's own content is orphaned by its removal).
+func (cf *channelFiles) sweepOrphans() {
+	gone := 0
+	for range 64 {
+		rows, err := cf.db.Query(`SELECT id FROM chfiles WHERE parent<>0 AND parent NOT IN (SELECT id FROM chfiles)`)
+		if err != nil {
+			return
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close() // before deleting: the database has one connection
+		if len(ids) == 0 {
+			break
+		}
+		for _, id := range ids {
+			_, _ = cf.db.Exec(`DELETE FROM chfiles WHERE id=?`, id)
+			_ = os.Remove(filepath.Join(cf.dir, strconv.FormatInt(id, 10)))
+		}
+		gone += len(ids)
+	}
+	if gone > 0 {
+		log.Printf("channel files: %d left in folders that were deleted removed", gone)
+	}
 }
 
 // sweepPartial removes, at start, the files an upload left unfinished when the server stopped in the middle (the
@@ -225,13 +258,35 @@ func (cf *channelFiles) op(ss *session, t string, m map[string]any) bool {
 			ss.refuse(t, "bad", "can't make that folder")
 			return true
 		}
-		var n int
+		h := cf.s.hub
+		h.mu.Lock()
+		boss := h.permsOf(comm, ss.uid)&pFiles != 0
+		h.mu.Unlock()
+		if !boss && !ss.cfMkdir.take(cfMkdirRate, cfMkdirBurst) {
+			ss.refuse(t, "slow", "slow down")
+			return true
+		}
+		var n, mine int
 		_ = cf.db.QueryRow(`SELECT COUNT(*) FROM chfiles WHERE ch=?`, ch).Scan(&n)
+		_ = cf.db.QueryRow(`SELECT COUNT(*) FROM chfiles WHERE ch=? AND dir=1 AND by=?`, ch, ss.uid).Scan(&mine)
 		if n >= 5000 {
 			ss.refuse(t, "full", "too many files here")
 			return true
 		}
-		if _, err := cf.db.Exec(`INSERT INTO chfiles(ch,comm,parent,name,dir,by,at) VALUES(?,?,?,?,1,?,?)`, ch, comm, folder, name, ss.uid, time.Now().UnixMilli()); err != nil {
+		if mine >= cfMkdirPerPerson && !boss {
+			ss.refuse(t, "full", "you have made too many folders here")
+			return true
+		}
+		// The folder it goes in is looked at again with upMu, as an upload does: a cf-del can't remove it in between
+		cf.upMu.Lock()
+		if !cf.folderOK(ch, folder) {
+			cf.upMu.Unlock()
+			ss.refuse(t, "bad", "can't make that folder")
+			return true
+		}
+		_, err := cf.db.Exec(`INSERT INTO chfiles(ch,comm,parent,name,dir,by,at) VALUES(?,?,?,?,1,?,?)`, ch, comm, folder, name, ss.uid, time.Now().UnixMilli())
+		cf.upMu.Unlock()
+		if err != nil {
 			ss.refuse(t, "server", err.Error())
 			return true
 		}
@@ -281,8 +336,10 @@ func (cf *channelFiles) op(ss *session, t string, m map[string]any) bool {
 				return true
 			}
 			_, _ = cf.db.Exec(`UPDATE chfiles SET name=? WHERE id=?`, name, id)
-		} else {
-			cf.removeTree(id)
+		} else if !cf.removeIdle(id) {
+			// An upload (or a new folder) went into it since the look above
+			ss.refuse(t, "busy", "still uploading")
+			return true
 		}
 		cf.list(ss, ch, parent)
 	default:
@@ -300,6 +357,25 @@ func (cf *channelFiles) othersIn(id int64, uid string) bool {
 		}
 	}
 	return false
+}
+
+// removeIdle deletes id (and all below it) unless an upload is still going there, as one step with uploads and new
+// folders (upMu: they check their folder and insert their row under it), so nothing can land in a folder between
+// the look and the delete and be left with no folder. False (nothing deleted) when busy.
+func (cf *channelFiles) removeIdle(id int64) bool {
+	cf.upMu.Lock()
+	defer cf.upMu.Unlock()
+	ids := cf.tree(id)
+	for _, x := range ids {
+		if cf.isPending(x) {
+			return false
+		}
+	}
+	for _, x := range ids {
+		_, _ = cf.db.Exec(`DELETE FROM chfiles WHERE id=?`, x)
+		_ = os.Remove(filepath.Join(cf.dir, strconv.FormatInt(x, 10)))
+	}
+	return true
 }
 
 // removeTree deletes a file, or a folder with everything in it.
@@ -411,7 +487,14 @@ func (cf *channelFiles) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cf.up.leave(uid, ip)
 	cf.upMu.Lock()
+	// The folder again, now that a cf-del (which takes upMu) can't remove it before the row is in
+	if !cf.folderOK(ch, folder) {
+		cf.upMu.Unlock()
+		http.Error(w, "no such channel or folder", http.StatusNotFound)
+		return
+	}
 	left := lim.ChannelFilesMB<<20 - cf.used(comm)
+
 	var items int
 	_ = cf.db.QueryRow(`SELECT COUNT(*) FROM chfiles WHERE ch=?`, ch).Scan(&items)
 	if left <= 0 || r.ContentLength > left || items >= 5000 {

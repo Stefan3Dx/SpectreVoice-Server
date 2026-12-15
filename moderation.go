@@ -484,23 +484,47 @@ func viaProxy(r *http.Request) (string, bool) {
 	return host, false
 }
 
-// The address a web request came from. Behind our proxy: the last X-Forwarded-For hop, the one the proxy itself
-// appended (what the client sent before it is the client's to write). X-Real-IP is never believed: Caddy passes on
-// the client's own.
+// requestIP: the limiter key of the address a web request came from (every caller uses it only to count by: the
+// password and newcomer gates, upload, crash, link and call-decline budgets). Behind our proxy: the last
+// X-Forwarded-For hop, the one the proxy itself appended (what the client sent before it is the client's to write).
+// X-Real-IP is never believed: Caddy passes on the client's own. An IPv6 address counts by its /64 (limiterKey):
+// one connection usually has a whole /64 and could take a fresh budget with every address of it.
 func requestIP(r *http.Request) string {
 	host, proxied := viaProxy(r)
 	if !proxied {
-		return host
+		return limiterKey(host)
 	}
 	xff := r.Header.Values("X-Forwarded-For")
 	if len(xff) == 0 {
-		return host
+		return limiterKey(host)
 	}
 	hops := strings.Split(xff[len(xff)-1], ",")
 	if ip := net.ParseIP(strings.TrimSpace(hops[len(hops)-1])); ip != nil {
-		return ip.String()
+		return limiterKeyIP(ip)
+	}
+	return limiterKey(host)
+}
+
+// limiterKey: what a per-address limit counts host by: an IPv4 address as it is (::ffff:a.b.c.d too, as a.b.c.d),
+// an IPv6 one by its /64 (its zone dropped; ::1 as it is). Anything that isn't an address stays as it is.
+func limiterKey(host string) string {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return limiterKeyIP(ip)
 	}
 	return host
+}
+
+func limiterKeyIP(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	if ip.IsLoopback() {
+		return ip.String() // ::1 stays itself (gateFree)
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String()
 }
 
 //go:embed delete.html

@@ -594,12 +594,18 @@ $('tabComm').onclick = () => openConv(SERVER_CHAT);
 
 on('msg', message);
 on('history', history);
-// A refused line: the ones waiting to be sent come off (the toast says why)
+// A refused line: the ones waiting to be sent come off (the toast says why); refused for writing too fast
+// ("slow"), the words go back in the box when it's empty, so nothing typed is lost
 on('error', (m) => {
   if (m.op !== 'say') return;
   const c = S.chat.get(S.cur);
-  if (c) { c.items = c.items.filter((x) => !x.pending); renderChat(); }
+  if (!c) return;
+  const lost = c.items.filter((x) => x.pending);
+  c.items = c.items.filter((x) => !x.pending);
+  renderChat();
+  if (m.why === 'slow' && lost.length && !$('say').value) $('say').value = lost.map((x) => x.text).join('\n');
 });
+
 on('app:welcome', () => { S.unread.clear(); updateUnread(); });
 on('poke', (m) => notify('👉 ' + m.name, m.text || '', null));
 // A colour or a picture changed, someone came or went (names on reactions): the lines again

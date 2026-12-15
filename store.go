@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, conv TEXT NOT NULL, 
 CREATE INDEX IF NOT EXISTS messages_conv ON messages(conv, id);
 CREATE INDEX IF NOT EXISTS messages_from ON messages(from_uid);
 CREATE TABLE IF NOT EXISTS e2e_devices(uid TEXT NOT NULL, dev TEXT NOT NULL, rec TEXT NOT NULL, ts INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY(uid, dev));
+CREATE TABLE IF NOT EXISTS dm_convs(uid TEXT NOT NULL, other TEXT NOT NULL, conv TEXT NOT NULL, PRIMARY KEY(uid, other)) WITHOUT ROWID;
 `
 
 func openStore(path string) (*store, error) {
@@ -121,6 +122,9 @@ func openStore(path string) (*store, error) {
 		if _, err := db.Exec(`ALTER TABLE messages ADD COLUMN sys TEXT NOT NULL DEFAULT ''`); err != nil {
 			return nil, fmt.Errorf("schema: %w", err)
 		}
+	}
+	if err := st.backfillDMConvs(); err != nil {
+		return nil, fmt.Errorf("schema: %w", err)
 	}
 	var n int
 	_ = db.QueryRow(`SELECT COUNT(*) FROM channels`).Scan(&n)
@@ -375,12 +379,86 @@ func dmOther(conv, uid string) string {
 }
 
 func (st *store) addMessage(m *chatMsg) error {
-	res, err := st.db.Exec(`INSERT INTO messages(conv,from_uid,from_name,text,at,enc,sys) VALUES(?,?,?,?,?,?,?)`, m.To, m.From, m.Name, m.Text, m.At, m.Enc, m.Sys)
+	const ins = `INSERT INTO messages(conv,from_uid,from_name,text,at,enc,sys) VALUES(?,?,?,?,?,?,?)`
+	a, b, dm := dmPair(m.To)
+	if !dm {
+		res, err := st.db.Exec(ins, m.To, m.From, m.Name, m.Text, m.At, m.Enc, m.Sys)
+		if err != nil {
+			return err
+		}
+		m.ID, _ = res.LastInsertId()
+		return nil
+	}
+	// A private message: the conversation is listed for both (dm_convs, what dms reads) in the same step
+	tx, err := st.db.Begin()
 	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(ins, m.To, m.From, m.Name, m.Text, m.At, m.Enc, m.Sys)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO dm_convs(uid,other,conv) VALUES(?1,?2,?3),(?2,?1,?3)`, a, b, m.To); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	m.ID, _ = res.LastInsertId()
 	return nil
+}
+
+// dmPair splits a private conversation's name (dmConv) into its two uids; false for any other conversation. A uid
+// never holds ':' (uidOf: base64url).
+func dmPair(conv string) (a, b string, ok bool) {
+	rest, ok := strings.CutPrefix(conv, "d:")
+	if !ok {
+		return "", "", false
+	}
+	a, b, ok = strings.Cut(rest, ":")
+	if !ok || a == "" || b == "" || strings.Contains(b, ":") {
+		return "", "", false
+	}
+	return a, b, true
+}
+
+// backfillDMConvs lists in dm_convs the private conversations a database from before it already holds (every
+// start; INSERT OR IGNORE, so a second run changes nothing). An index range on messages_conv, not a scan.
+func (st *store) backfillDMConvs() error {
+	rows, err := st.db.Query(`SELECT DISTINCT conv FROM messages WHERE conv >= 'd:' AND conv < 'd;'`)
+	if err != nil {
+		return err
+	}
+	var convs []string
+	for rows.Next() {
+		var c string
+		if rows.Scan(&c) == nil {
+			convs = append(convs, c)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(convs) == 0 {
+		return nil
+	}
+	tx, err := st.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, c := range convs {
+		a, b, ok := dmPair(c)
+		if !ok {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO dm_convs(uid,other,conv) VALUES(?1,?2,?3),(?2,?1,?3)`, a, b, c); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // history gives up to limit messages of conv older than before (0: the newest), oldest first.
@@ -499,11 +577,16 @@ type dmSummary struct {
 	Blocked bool  `json:"blocked,omitempty"`
 }
 
-// dms lists uid's private conversations, the most recent first.
+// dmsQuery: uid's private conversations (dm_convs) with their newest message, the most recent first. Index lookups
+// only (dm_convs' key, messages_conv per conversation): never a scan of messages. A listed conversation with no
+// message left joins nothing and is not shown.
+const dmsQuery = `SELECT m.id,m.conv,m.from_uid,m.from_name,m.text,m.at,m.edited,m.deleted,m.enc,m.sys FROM dm_convs d
+		JOIN messages m ON m.id=(SELECT MAX(id) FROM messages WHERE conv=d.conv)
+		WHERE d.uid=? ORDER BY m.id DESC LIMIT ?`
+
+// dms lists uid's private conversations, the most recent first. On the read pool: the writer stays free for sends.
 func (st *store) dms(uid string, limit int) ([]dmSummary, error) {
-	rows, err := st.db.Query(`SELECT m.id,m.conv,m.from_uid,m.from_name,m.text,m.at,m.edited,m.deleted,m.enc,m.sys FROM messages m
-		JOIN (SELECT conv, MAX(id) AS id FROM messages WHERE conv LIKE ? OR conv LIKE ? GROUP BY conv) l ON l.id=m.id
-		ORDER BY m.id DESC LIMIT ?`, "d:"+uid+":%", "d:%:"+uid, limit)
+	rows, err := st.rd.Query(dmsQuery, uid, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -522,18 +605,57 @@ func (st *store) dms(uid string, limit int) ([]dmSummary, error) {
 	}
 	rows.Close()
 	for i := range out {
-		out[i].Name = st.userName(out[i].With)
+		_ = st.rd.QueryRow(`SELECT name FROM users WHERE uid=?`, out[i].With).Scan(&out[i].Name)
 	}
 	return out, nil
 }
 
 // wipeUser forgets what the server keeps about uid (its account deletion): its messages and its row.
 func (st *store) wipeUser(uid string) (int, error) {
-	res, err := st.db.Exec(`DELETE FROM messages WHERE from_uid=? OR conv LIKE ? OR conv LIKE ?`, uid, "d:"+uid+":%", "d:%:"+uid)
+	// Their messages anywhere, and both sides of their private conversations (found in dm_convs, never by a
+	// pattern over conv: no scan of messages, and no '_' in a uid matching other people's conversations)
+	rows, err := st.db.Query(`SELECT conv FROM dm_convs WHERE uid=?`, uid)
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
+	var convs []string
+	for rows.Next() {
+		var c string
+		if rows.Scan(&c) == nil {
+			convs = append(convs, c)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	tx, err := st.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var n int64
+	res, err := tx.Exec(`DELETE FROM messages WHERE from_uid=?`, uid)
+	if err != nil {
+		return 0, err
+	}
+	k, _ := res.RowsAffected()
+	n += k
+	for _, c := range convs {
+		res, err := tx.Exec(`DELETE FROM messages WHERE conv=?`, c)
+		if err != nil {
+			return 0, err
+		}
+		k, _ := res.RowsAffected()
+		n += k
+	}
+	if _, err := tx.Exec(`DELETE FROM dm_convs WHERE uid=?1 OR other=?1`, uid); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+
 	// What else the server keeps about them: devices for push, where they're a member (not what they own),
 	// their roles there, where they were last. Bans stay (they're the community's, not the person's).
 	for _, q := range []string{

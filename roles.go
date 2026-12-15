@@ -367,13 +367,18 @@ func (m *mods) dispatch(ss *session, t string, msg map[string]any) bool {
 				}
 			}
 		}
+		// A whisper into that channel (or to someone in it) ends there too
+		unwhispered := h.unwhisperBanned(uid, ch)
 		h.mu.Unlock()
 		for i, o := range moved {
 			o.send(map[string]any{"t": "moved", "ch": to[i], "by": ss.name})
 		}
-		if len(moved) > 0 {
+		if unwhispered {
+			m.s.voice.syncAll()
+		} else if len(moved) > 0 {
 			m.s.voice.sync(chs...)
 		}
+
 	case "ch-unban":
 		m.remove(uid, "ch-ban", i64(msg, "ch"))
 	case "voice-mute", "voice-unmute":

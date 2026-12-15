@@ -184,7 +184,13 @@ func (s *server) eventOp(ss *session, t string, m map[string]any) bool {
 	case "event-del":
 		s.eventCancel(ss, i64(m, "id"))
 	case "event-rsvp":
+		// Each one is written and told to everyone: the small budget (limits.go)
+		if !s.hub.staff(ss.uid) && !ss.small.take(smallOpRate, smallOpBurst) {
+			ss.refuse(t, "slow", "slow down")
+			return true
+		}
 		s.eventRSVP(ss, i64(m, "id"), str(m, "kind"))
+
 	case "event-mute":
 		on, _ := boolOf(m, "on")
 		if on {

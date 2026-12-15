@@ -103,16 +103,19 @@ func (st *store) touchSeen(uid string) {
 	_, _ = st.db.Exec(`UPDATE users SET seen=? WHERE uid=?`, time.Now().UnixMilli(), uid)
 }
 
-// dmUnread fills in what uid has read of each private chat, and how many of the other's messages came after.
+// dmUnread fills in what uid has read of each private chat, and how many of the other's messages came after. On the
+// read pool (like dms): up to 100 conversations, 3 lookups each, never queued in front of the writer.
 func (st *store) dmUnread(uid string, list []dmSummary) {
 	for i := range list {
 		conv := dmConv(uid, list[i].With)
 		var last int64
-		_ = st.db.QueryRow(`SELECT last FROM dm_reads WHERE uid=? AND conv=?`, uid, conv).Scan(&last)
+		_ = st.rd.QueryRow(`SELECT last FROM dm_reads WHERE uid=? AND conv=?`, uid, conv).Scan(&last)
 		var n int
-		_ = st.db.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE conv=? AND id>? AND from_uid<>? AND deleted=0 LIMIT ?)`, conv, last, uid, dmsUnreadCapped+1).Scan(&n)
+		_ = st.rd.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE conv=? AND id>? AND from_uid<>? AND deleted=0 LIMIT ?)`, conv, last, uid, dmsUnreadCapped+1).Scan(&n)
 		list[i].Read, list[i].Unread = last, n
-		list[i].Blocked = st.blockedBetween(uid, list[i].With)
+		var b int
+		_ = st.rd.QueryRow(`SELECT COUNT(*) FROM blocks WHERE (uid=? AND other=?) OR (uid=? AND other=?)`, uid, list[i].With, list[i].With, uid).Scan(&b)
+		list[i].Blocked = b > 0
 	}
 }
 

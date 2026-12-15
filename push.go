@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,6 +56,8 @@ type pusher struct {
 	dropped atomic.Int64 // general pushes dropped on a full queue (logged now and then)
 	// relay: no credentials of its own, the pushes go through the donation service (pushrelay.go)
 	relay func(token string, data map[string]string, ttl string) error
+	// mentions: how many mention pushes each sender may still cause (limits.go)
+	mentions mentionGate
 }
 
 type pushJob struct {
@@ -456,16 +459,36 @@ func (h *hub) pushFor(ss *session, msg *chatMsg, ch int64, other string) {
 	if len(want) > 500 {
 		return
 	}
+	// Blocks hold for mentions too: nobody who blocked the sender (or was blocked) gets their pushes
+	blk := h.s.store.blockedWith(ss.uid)
 	h.mu.Lock()
 	for u := range want {
-		if h.online(u) {
+		if h.online(u) || blk[u] {
 			delete(want, u)
 		}
 	}
 	h.mu.Unlock()
+	to := make([]string, 0, len(want))
 	for u := range want {
+		to = append(to, u)
+	}
+	sort.Strings(to)
+	// One push a recipient per sender in mentionCooldown, and a cap a minute (limits.go): a flood of @name can't
+	// bomb a phone or fill the queue others' pushes wait in
+	all := everyone && everyoneSaid(found)
+	for _, u := range p.mentions.allow(ss.uid, to, all) {
 		p.notify(u, h.s.pushData(map[string]string{"kind": "mention", "title": msg.Name + " · #" + cname, "body": text, "from": ss.uid, "conv": map[bool]string{true: fmt.Sprintf("g:%d", comm), false: fmt.Sprintf("c:%d", ch)}[ch < 0], "comm": fmt.Sprint(comm)}))
 	}
+}
+
+// everyoneSaid: the mentions include @everyone (or its Romanian forms).
+func everyoneSaid(found [][]string) bool {
+	for _, f := range found {
+		if n := strings.ToLower(f[1]); n == "everyone" || n == "toti" || n == "toți" {
+			return true
+		}
+	}
+	return false
 }
 
 // pushData: what goes through Google to the phone. By default nothing of the message (who, what): only that there

@@ -816,8 +816,12 @@ func (s *server) handleBus(w http.ResponseWriter, r *http.Request) {
 		case "lei":
 			b.busLei(sp, c, m)
 		case "play":
-			b.conns.Add(1)
-			go func() { defer b.conns.Done(); b.play(sp, c, m) }()
+			// The checks and the budget here (play.go): a flood is answered on this loop, no goroutine for it
+			if p := b.playAdmit(c, m); p != nil {
+				b.conns.Add(1)
+				go func() { defer b.conns.Done(); b.play(sp, c, m, p) }()
+			}
+
 		default:
 			m["from"] = c.uid
 			m["relay"] = true

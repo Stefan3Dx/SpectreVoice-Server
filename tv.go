@@ -1038,19 +1038,32 @@ func (l *tvLogos) get(u string) ([]byte, string, bool) {
 		}
 	}
 	if e == nil {
+		// Each key is in l.order exactly once while it is in l.m (so the eviction below drops only what it pops). A
+		// retry of a failed one (data nil, nothing counted in bytes) keeps its place: appended again, its stale
+		// copy would later evict the fresh entry.
+		had := l.m[u] != nil
 		e = &tvLogo{ready: make(chan struct{})}
 		l.m[u] = e
-		l.order = append(l.order, u)
+		if !had {
+			l.order = append(l.order, u)
+		}
 		for len(l.order) > 0 && (len(l.order) > tvLogoEntries || l.bytes > tvLogoBytes) {
 			old := l.order[0]
 			l.order = l.order[1:]
-			if o := l.m[old]; o != nil && o != e {
+			if o := l.m[old]; o == e {
+				// The one being fetched now stays (to the back), still listed
+				l.order = append(l.order, old)
+				if len(l.order) == 1 {
+					break
+				}
+			} else if o != nil {
 				l.bytes -= len(o.data)
 				delete(l.m, old)
 			}
 		}
 		go l.fetch(u, e)
 	}
+
 	l.mu.Unlock()
 	select {
 	case <-e.ready:

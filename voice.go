@@ -470,7 +470,8 @@ func (v *voice) talkWatch() {
 		h.mu.Lock()
 		for _, ss := range h.sessions {
 			// Someone silenced (or not let talk in a moderated channel) isn't shown talking either
-			on := hot[ss.sid] && !ss.mic && h.maySpeak(ss)
+			// Nor someone in no channel (ch 0) who isn't whispering: nobody hears them
+			on := hot[ss.sid] && !ss.mic && h.maySpeak(ss) && (ss.ch != 0 || ss.whispering)
 			if on != ss.talk {
 				ss.talk = on
 				h.toComm(ss.comm, map[string]any{"t": "talk", "sid": ss.sid, "on": on})
@@ -503,7 +504,8 @@ func (sp hearing) hears(sid int, ch int64) bool {
 	if sp.whisper {
 		return sp.toSid[sid] || sp.toCh[ch]
 	}
-	return sp.ch == ch
+	// No channel (0) is nowhere, not a room: the people there don't hear each other
+	return sp.ch != 0 && sp.ch == ch
 }
 
 func (v *voice) syncSome(chs []int64, all bool) {
@@ -524,7 +526,11 @@ func (v *voice) syncSome(chs []int64, all bool) {
 		if !h.maySpeak(ss) {
 			continue
 		}
+		if ss.ch == 0 && !ss.whispering {
+			continue // in no channel: heard by nobody (hears says the same)
+		}
 		hr := hearing{sid: ss.sid, ch: ss.ch, whisper: ss.whispering}
+
 		if ss.whispering {
 			all = true
 			hr.toSid, hr.toCh = map[int]bool{}, map[int64]bool{}
