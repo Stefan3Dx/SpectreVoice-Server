@@ -16,7 +16,7 @@ func TestWebGamesRules(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node not found")
 	}
-	for _, script := range []string{"web/games/test/run.mjs", "web/games/test/kotlin.mjs"} {
+	for _, script := range []string{"web/games/test/run.mjs", "web/games/test/kotlin.mjs", "web/games/test/fixes.mjs"} {
 		out, err := exec.Command("node", script).CombinedOutput()
 		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), "OK ") {
 			t.Fatalf("%s: %v\n%s", script, err, out)

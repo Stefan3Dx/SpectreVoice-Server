@@ -28,6 +28,7 @@ const eventSchema = `
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, title TEXT NOT NULL, about TEXT NOT NULL DEFAULT '', start INTEGER NOT NULL, end_at INTEGER NOT NULL DEFAULT 0, ch INTEGER NOT NULL DEFAULT 0, by TEXT NOT NULL, created INTEGER NOT NULL, cancelled INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS events_start ON events(start);
 CREATE TABLE IF NOT EXISTS event_rsvp(event INTEGER NOT NULL, uid TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(event, uid));
+CREATE INDEX IF NOT EXISTS event_rsvp_uid ON event_rsvp(uid);
 CREATE TABLE IF NOT EXISTS event_mute(uid TEXT PRIMARY KEY, at INTEGER NOT NULL);
 `
 
@@ -81,8 +82,18 @@ func scanEvent(row interface{ Scan(...any) error }) (*event, error) {
 	return e, nil
 }
 
+// The events list's reads (on the read pool; see TestReadQueryPlans).
+const (
+	eventCountsSQL = `SELECT COUNT(CASE WHEN kind='going' THEN 1 END), COUNT(CASE WHEN kind='interested' THEN 1 END) FROM event_rsvp WHERE event=?`
+	eventMineSQL   = `SELECT event, kind FROM event_rsvp WHERE uid=?`
+	// The first ? bounds the scan: no event runs longer than eventMaxLong (a day's slack), so what started before
+	// that is over, and the years of past events aren't read each time
+	eventsNowSQL  = `WHERE start > ? AND ((start > ? AND (cancelled=0 OR start > ?)) OR (cancelled=0 AND start <= ? AND (end_at > ? OR (end_at = 0 AND start > ?)))) ORDER BY start, id LIMIT ?`
+	eventsPastSQL = `WHERE cancelled=0 AND start <= ? AND start > ? ORDER BY start DESC, id DESC LIMIT ?`
+)
+
 func (st *store) event(id int64) (*event, error) {
-	e, err := scanEvent(st.db.QueryRow(`SELECT `+eventCols+` FROM events WHERE id=?`, id))
+	e, err := scanEvent(st.rd.QueryRow(`SELECT `+eventCols+` FROM events WHERE id=?`, id))
 	if err != nil {
 		return nil, err
 	}
@@ -92,12 +103,12 @@ func (st *store) event(id int64) (*event, error) {
 
 // eventCounts fills who's going and interested, and the maker's name.
 func (st *store) eventCounts(e *event) {
-	_ = st.db.QueryRow(`SELECT COUNT(CASE WHEN kind='going' THEN 1 END), COUNT(CASE WHEN kind='interested' THEN 1 END) FROM event_rsvp WHERE event=?`, e.ID).Scan(&e.Going, &e.Interested)
+	_ = st.rd.QueryRow(eventCountsSQL, e.ID).Scan(&e.Going, &e.Interested)
 	e.ByName = st.userName(e.By)
 }
 
 func (st *store) eventsQuery(q string, args ...any) ([]*event, error) {
-	rows, err := st.db.Query(`SELECT `+eventCols+` FROM events `+q, args...)
+	rows, err := st.rd.Query(`SELECT `+eventCols+` FROM events `+q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -121,8 +132,8 @@ func (st *store) eventsQuery(q string, args ...any) ([]*event, error) {
 func (st *store) eventList(uid string, now time.Time) ([]*event, error) {
 	ms := now.UnixMilli()
 	// Now: started, and not ended (no end: for 2 hours)
-	cur, err := st.eventsQuery(`WHERE (start > ? AND (cancelled=0 OR start > ?)) OR (cancelled=0 AND start <= ? AND (end_at > ? OR (end_at = 0 AND start > ?))) ORDER BY start, id LIMIT ?`,
-		ms, ms, ms, ms, ms-2*3600_000, eventUpcoming+50)
+	cur, err := st.eventsQuery(eventsNowSQL,
+		ms-(eventMaxLong+24*time.Hour).Milliseconds(), ms, ms, ms, ms, ms-2*3600_000, eventUpcoming+50)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +141,7 @@ func (st *store) eventList(uid string, now time.Time) ([]*event, error) {
 	for _, e := range cur {
 		seen[e.ID] = true
 	}
-	past, err := st.eventsQuery(`WHERE cancelled=0 AND start <= ? AND start > ? ORDER BY start DESC, id DESC LIMIT ?`, ms, ms-30*24*3600_000, eventPastShown+50)
+	past, err := st.eventsQuery(eventsPastSQL, ms, ms-30*24*3600_000, eventPastShown+50)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +153,7 @@ func (st *store) eventList(uid string, now time.Time) ([]*event, error) {
 		}
 	}
 	mine := map[int64]string{}
-	if rows, err := st.db.Query(`SELECT event, kind FROM event_rsvp WHERE uid=?`, uid); err == nil {
+	if rows, err := st.rd.Query(eventMineSQL, uid); err == nil {
 		for rows.Next() {
 			var id int64
 			var k string

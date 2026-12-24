@@ -17,13 +17,19 @@ func glareRun(t *testing.T, polite bool) (s *server, va *voiceClient, a, b *tcli
 	a, _ = dialV(t, hs, newKey(t), "A", "")
 	va = newVoiceClient(t, a)
 	stop = make(chan struct{})
-	t.Cleanup(func() { close(stop) })
+	// Registered after newVoiceClient's pc.Close, so it runs first (cleanups run last-in first-out), and it waits for
+	// the reader below to end: before, A's connection was closed while the reader could still be handling a late
+	// "rtc" of the server, whose SetRemoteDescription then failed with "connection closed" and failed a test that had
+	// passed (1 in 7 to 20 runs under load)
+	readerDone := make(chan struct{})
+	t.Cleanup(func() { close(stop); <-readerDone })
 	errs = make(chan map[string]any, 10)
 	answers = make(chan struct{}, 10)
 	crossed := make(chan struct{})
 	var keep bool
 	again := false // polite A: its own offer still to make after answering the server's
 	go func() {
+		defer close(readerDone)
 		ignoredOne := false
 		for {
 			select {

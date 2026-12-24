@@ -212,7 +212,11 @@ export function createHub(env) {
     announce(t);
     changed();
   }
-  const forget = (id) => { lastMove.delete(id); afk.delete(id); gotUp.delete(id); lastPrivates.delete(id); };
+  const forget = (id) => {
+    lastMove.delete(id); afk.delete(id); gotUp.delete(id); lastPrivates.delete(id);
+    // Moves passed to the server for a table that's gone: nobody is waiting for the answer
+    for (const [ref, p] of [...pendingHouse]) if (p.id === id) pendingHouse.delete(ref);
+  };
   const upTooLong = (id, uid, t0) => { const at = gotUp.get(id)?.get(uid); return at !== undefined && t0 - at >= GONE_MS; };
   const betsOpen = (t) => R.isDuel(t.kind) && t.started && t.wagers.length < 40 && now() - t.startedAt < BET_WINDOW_MS && t.state?.final !== true;
 
@@ -571,7 +575,9 @@ export function createHub(env) {
         } else if (m.op === 'pot' && m.why === 'gone' && typeof m.id === 'string') lostPot(tables.get(m.id));
         return;
       case 'open': {
-        // Back on the bus: our money tables whose pot went meanwhile start again
+        // Back on the bus: what was sent on the old connection will never be answered
+        pendingHouse.clear();
+        // Our money tables whose pot went meanwhile start again
         if (!potMode()) return;
         const my = me().uid;
         for (const t of [...tables.values()]) {
@@ -723,7 +729,7 @@ export function createHub(env) {
     try {
       for (const t of [...tables.values()]) if (t.host === my || t.players.some((p) => p.uid === my)) { try { leave(t.id); } catch { /* going anyway */ } }
     } finally { sendFn = was; }
-    tables.clear(); secret.clear(); privates.clear(); talk.clear(); invites = [];
+    tables.clear(); secret.clear(); privates.clear(); talk.clear(); invites = []; pendingHouse.clear();
     lastPrivates.clear(); leftOnPurpose.clear(); rejoinAsked.clear();
     openId = null;
     changed();
@@ -735,9 +741,17 @@ export function createHub(env) {
     const slow = () => { try { slowTick(); } catch (e) { console.error('games', e); } };
     setTimeout(slow, 5000);
     timers.push(setIntervalFn(slow, 15000));
-    timers.push(setIntervalFn(() => { try { const t0 = now(); partyTick(t0); watchTurns(t0); } catch (e) { console.error('games', e); } }, 400));
+    // The clock: every 400 ms while there are tables, every 5 s with none (a table that comes waits that long for
+    // its first look, its clocks run in tens of seconds)
+    running = true;
+    const tick = () => {
+      try { const t0 = now(); partyTick(t0); watchTurns(t0); } catch (e) { console.error('games', e); }
+      if (running) clockTimer = setTimeout(tick, tables.size ? 400 : 5000);
+    };
+    clockTimer = setTimeout(tick, 400);
   }
-  function stop() { for (const t of timers.splice(0)) clearInterval(t); }
+  let running = false, clockTimer = 0;
+  function stop() { running = false; clearTimeout(clockTimer); for (const t of timers.splice(0)) clearInterval(t); }
 
   return {
     tables, privates, talk, Lei, Scores,
@@ -753,6 +767,8 @@ export function createHub(env) {
       play(id, { op: 'wager', on: seat, v: amount });
     },
     invite: (id, uid) => send({ t: 'g', op: 'invite', id, to: uid, name: me().name }),
+    // Moves passed on to the server and not answered yet (of table [id], or all)
+    housePending: (id) => [...pendingHouse.values()].filter((p) => id === undefined || p.id === id).length,
     say, betsOpen, watchTurns, partyTick, slowTick, leftServer, start, stop, me,
     secretOf: (id) => { const t = tables.get(id); return t ? sec(t) : secret.get(id); },
   };

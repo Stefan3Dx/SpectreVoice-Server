@@ -191,9 +191,13 @@ func (cf *channelFiles) clearPending(id int64) {
 	cf.pendMu.Unlock()
 }
 
-func (cf *channelFiles) used(comm int64) int64 {
+func (cf *channelFiles) used(comm int64) int64 { return usedOn(cf.db, comm) }
+
+// usedOn: the bytes a community's channel files take, read on [db] (a listing reads it on the read pool; a
+// quota check before an upload stays on the writer, in step with it).
+func usedOn(db *sql.DB, comm int64) int64 {
 	var n sql.NullInt64
-	_ = cf.db.QueryRow(`SELECT SUM(size) FROM chfiles WHERE comm=?`, comm).Scan(&n)
+	_ = db.QueryRow(cfUsedSQL, comm).Scan(&n)
 	return n.Int64
 }
 
@@ -207,18 +211,15 @@ func (cf *channelFiles) folderOK(ch, folder int64) bool {
 	return n == 1
 }
 
-func (cf *channelFiles) list(ss *session, ch, folder int64) {
-	comm, ok := cf.readable(ss.uid, ch)
-	if !ok || !cf.folderOK(ch, folder) {
-		ss.refuse("cf-list", "gone", "no such channel or folder")
-		return
-	}
-	rows, err := cf.db.Query(`SELECT f.id,f.name,f.dir,f.size,f.by,f.at,COALESCE(u.name,'') FROM chfiles f LEFT JOIN users u ON u.uid=f.by WHERE f.ch=? AND f.parent=? ORDER BY f.dir DESC, f.name COLLATE NOCASE`, ch, folder)
+// contents reads a folder's listing and its way up (for the breadcrumbs) on the read pool: a listing has no write
+// to keep in step with, and a busy writer doesn't hold it up.
+func (cf *channelFiles) contents(ch, folder int64) (items, path []cfItem, err error) {
+	rd := cf.s.store.rd
+	rows, err := rd.Query(cfListSQL, ch, folder)
 	if err != nil {
-		ss.refuse("cf-list", "server", err.Error())
-		return
+		return nil, nil, err
 	}
-	items := []cfItem{}
+	items = []cfItem{}
 	for rows.Next() {
 		var it cfItem
 		var dir int
@@ -228,19 +229,38 @@ func (cf *channelFiles) list(ss *session, ch, folder int64) {
 		}
 	}
 	rows.Close()
-	// The way up, for the breadcrumbs
-	path := []cfItem{}
+	path = []cfItem{}
 	for f, i := folder, 0; f != 0 && i < 32; i++ {
 		var it cfItem
 		var parent int64
-		if cf.db.QueryRow(`SELECT id,name,parent FROM chfiles WHERE id=?`, f).Scan(&it.ID, &it.Name, &parent) != nil {
+		if rd.QueryRow(cfPathSQL, f).Scan(&it.ID, &it.Name, &parent) != nil {
 			break
 		}
 		path = append([]cfItem{it}, path...)
 		f = parent
 	}
+	return items, path, nil
+}
+
+const (
+	cfListSQL = `SELECT f.id,f.name,f.dir,f.size,f.by,f.at,COALESCE(u.name,'') FROM chfiles f LEFT JOIN users u ON u.uid=f.by WHERE f.ch=? AND f.parent=? ORDER BY f.dir DESC, f.name COLLATE NOCASE`
+	cfPathSQL = `SELECT id,name,parent FROM chfiles WHERE id=?`
+	cfUsedSQL = `SELECT SUM(size) FROM chfiles WHERE comm=?`
+)
+
+func (cf *channelFiles) list(ss *session, ch, folder int64) {
+	comm, ok := cf.readable(ss.uid, ch)
+	if !ok || !cf.folderOK(ch, folder) {
+		ss.refuse("cf-list", "gone", "no such channel or folder")
+		return
+	}
+	items, path, err := cf.contents(ch, folder)
+	if err != nil {
+		ss.refuse("cf-list", "server", err.Error())
+		return
+	}
 	ss.send(map[string]any{"t": "cf", "ch": ch, "folder": folder, "path": path, "items": items,
-		"used": cf.used(comm), "quota": cf.s.limits().ChannelFilesMB << 20, "maxFile": min(cf.s.cfg.fileMB, cf.s.limits().FileMB) << 20})
+		"used": usedOn(cf.s.store.rd, comm), "quota": cf.s.limits().ChannelFilesMB << 20, "maxFile": min(cf.s.cfg.fileMB, cf.s.limits().FileMB) << 20})
 }
 
 func (cf *channelFiles) op(ss *session, t string, m map[string]any) bool {

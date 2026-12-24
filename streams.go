@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
@@ -633,23 +634,20 @@ func (s *server) publish(rm *room, c *conn, offer string) (*webrtc.PeerConnectio
 			}
 		}
 		var lastErr time.Time
-		for {
-			p, _, err := remote.ReadRTP()
-			if err != nil {
-				return
-			}
+		readRTP(remote, func(p *rtp.Packet) bool {
 			n := int64(p.MarshalSize())
 			rm.bytes.Add(n)
 			statStreamIn.Add(n)
 			if f.owner.Load() != pc {
-				return // a newer connection of the streamer feeds it now
+				return false // a newer connection of the streamer feeds it now
 			}
 			// One viewer's error isn't everyone's: keep forwarding
 			if err := f.write(pc, p); err != nil && !errors.Is(err, io.ErrClosedPipe) && time.Since(lastErr) > 10*time.Second {
 				lastErr = time.Now()
 				log.Printf("[%s] forward: %v", rm.name, err)
 			}
-		}
+			return true
+		})
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
 		switch st {
@@ -1035,11 +1033,7 @@ func (rm *room) readLayer(remote *webrtc.TrackRemote, pc *webrtc.PeerConnection)
 			rm.tellLayer(sub, false)
 		}
 	}
-	for {
-		p, _, err := remote.ReadRTP()
-		if err != nil {
-			return
-		}
+	readRTP(remote, func(p *rtp.Packet) bool {
 		now := time.Now()
 		l.bytes.Add(int64(len(p.Payload) + 12))
 		rm.bytes.Add(int64(len(p.Payload) + 12))
@@ -1048,7 +1042,7 @@ func (rm *room) readLayer(remote *webrtc.TrackRemote, pc *webrtc.PeerConnection)
 		sim.mu.RLock()
 		if sim.layers[rid] != l {
 			sim.mu.RUnlock()
-			return // the streamer's newer connection sends this layer now
+			return false // the streamer's newer connection sends this layer now
 		}
 		views := make([]*subscriber, 0, len(sim.viewers))
 		for sub := range sim.viewers {
@@ -1065,7 +1059,8 @@ func (rm *room) readLayer(remote *webrtc.TrackRemote, pc *webrtc.PeerConnection)
 				rm.tellLayer(sub, true)
 			}
 		}
-	}
+		return true
+	})
 }
 
 // addSwitcher gives a viewer its own video track, fed by one layer at a time.
@@ -1264,6 +1259,33 @@ func (rm *room) removeSub(sub *subscriber) {
 		log.Printf("[%s] viewer out (%d)", rm.name, n)
 		if rm.onViewers != nil {
 			rm.onViewers()
+		}
+	}
+}
+
+// rtpReader is what readRTP reads: a pion TrackRemote.
+type rtpReader interface {
+	Read(b []byte) (int, interceptor.Attributes, error)
+}
+
+// readRTP hands each packet of [r] to [handle] until a read fails or handle returns false. Like voice.go, it reads
+// into one buffer and unmarshals into one packet, instead of ReadRTP's buffer and packet per call (thousands a
+// second per streamer). The packet is only good until handle returns: WriteRTP marshals per binding before it
+// returns and the simulcast sent log keeps numbers only, so nothing holds on to it. A packet that doesn't parse is
+// skipped.
+func readRTP(r rtpReader, handle func(p *rtp.Packet) bool) {
+	buf := make([]byte, 1500)
+	var p rtp.Packet
+	for {
+		n, _, err := r.Read(buf)
+		if err != nil {
+			return
+		}
+		if p.Unmarshal(buf[:n]) != nil {
+			continue
+		}
+		if !handle(&p) {
+			return
 		}
 	}
 }

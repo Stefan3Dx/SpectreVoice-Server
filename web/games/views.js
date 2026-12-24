@@ -23,12 +23,19 @@ function seatChip(v, i, active, under, badge) {
     el('span', { class: 'gm-seat-txt' }, el('b', { text: p?.name || '?' }), under ? el('small', { text: under }) : null),
     badge ? el('span', { class: 'gm-badge', text: badge }) : null);
 }
-function stakeInput(v, key, value, max) {
-  const inp = el('input', { type: 'number', class: 'gm-stake', min: 1, max: Math.max(1, max), step: 1, value: v.ui[key] ?? value, dataset: { k: v.t.id + ':' + key } });
+// A stake brought within [lo, hi] (a whole number; hi below lo gives lo): what's typed can be above the purse after
+// a loss, and the server ignores a move it can't pay without a word
+export const fitStake = (x, lo, hi, d = lo) => {
+  const n = Math.trunc(Number(x));
+  return Math.min(Math.max(Number.isFinite(n) ? n : d, lo), Math.max(lo, hi));
+};
+function stakeInput(v, key, value, max, lo = 1) {
+  const typed = v.ui[key] ?? value;
+  const inp = el('input', { type: 'number', class: 'gm-stake', min: lo, max: Math.max(1, max), step: 1, value: Number.isFinite(max) ? fitStake(typed, lo, max, value) : typed, dataset: { k: v.t.id + ':' + key } });
   inp.oninput = () => { v.ui[key] = inp.value; };
   return inp;
 }
-const readStake = (v, key, d) => { const x = Math.trunc(Number(v.ui[key] ?? d)); return Number.isFinite(x) ? x : d; };
+const readStake = (v, key, d, lo = -Infinity, hi = Infinity) => { const x = Math.trunc(Number(v.ui[key] ?? d)); return fitStake(x, lo, hi, d); };
 
 // ====== Tic-tac-toe and Connect four ======
 
@@ -159,8 +166,7 @@ function barbut(v) {
     kids.push(banner(myTurn ? t('gYourTurn') : t('gTurnOf', { name: name(v, thrower) })));
     if (myTurn) kids.push(el('button', { type: 'button', class: 'primary gm-big', id: 'gmRoll', text: '🎲 ' + t('gRoll'), onclick: () => v.play({ op: 'roll' }) }));
     if (v.host && s.turn === 0 && s.throwers.length === s.wins.length) {
-      const inp = stakeInput(v, 'stake', s.stake, 100000);
-      inp.min = 0;
+      const inp = stakeInput(v, 'stake', s.stake, 100000, 0);
       kids.push(el('div', { class: 'row gm-ctl' }, el('span', { class: 'muted', text: t('gSetStake') }), inp,
         el('button', { type: 'button', text: t('gSet'), onclick: () => v.play({ op: 'stake', v: readStake(v, 'stake', s.stake) }) })));
     }
@@ -179,11 +185,13 @@ function roulette(v) {
   const canBet = v.seat >= 0 && s.phase === 'bet' && !s.ready[v.seat];
   const mine = v.seat >= 0 ? s.bets[v.seat] : [];
   const onCell = (type, value) => mine.filter((b) => b.type === type && b.value === value).reduce((a, b) => a + b.amount, 0);
-  const bet = (type, value) => { if (canBet) v.play({ op: 'bet', type, value, v: ui.chip }); };
+  // The chip in hand, or the biggest one the purse still covers (after a loss it may be under the one chosen)
+  const chip = CHIPS.filter((c) => c <= ui.chip && c <= v.purse).pop();
+  const bet = (type, value) => { if (canBet && chip) v.play({ op: 'bet', type, value, v: chip }); };
   const cell = (label, type, value, cls) => {
     const amt = onCell(type, value);
     const win = s.phase === 'spun' && Roulette.multiplier(type, value, s.result) > 0;
-    return el('button', { type: 'button', class: 'gm-rc ' + cls + (win ? ' hit' : ''), disabled: !canBet, dataset: { bet: type + ':' + value }, onclick: () => bet(type, value) },
+    return el('button', { type: 'button', class: 'gm-rc ' + cls + (win ? ' hit' : ''), disabled: !canBet || !chip, dataset: { bet: type + ':' + value }, onclick: () => bet(type, value) },
       el('span', { text: label }), amt ? el('span', { class: 'gm-chip', text: String(amt) }) : null);
   };
   const color = (n) => (n === 0 ? 'z' : Roulette.RED.has(n) ? 'r' : 'k');
@@ -212,7 +220,7 @@ function roulette(v) {
   }));
   const ctl = el('div', { class: 'row wrap gm-ctl' });
   if (canBet) {
-    ctl.append(...CHIPS.map((c) => el('button', { type: 'button', class: 'gm-chipbtn' + (ui.chip === c ? ' on' : ''), text: String(c), disabled: c > v.purse, onclick: () => { ui.chip = c; v.redraw(); } })));
+    ctl.append(...CHIPS.map((c) => el('button', { type: 'button', class: 'gm-chipbtn' + (chip === c ? ' on' : ''), text: String(c), disabled: c > v.purse, onclick: () => { ui.chip = c; v.redraw(); } })));
     ctl.append(el('button', { type: 'button', text: t('gUndo'), disabled: !mine.length, onclick: () => v.play({ op: 'undo' }) }),
       el('button', { type: 'button', text: t('gClear'), disabled: !mine.length, onclick: () => v.play({ op: 'clear' }) }),
       el('button', { type: 'button', class: 'primary', id: 'gmReady', text: t('gReady'), onclick: () => v.play({ op: 'ready' }) }));
@@ -233,8 +241,9 @@ function slots(v) {
   const msg = s.spins === 0 ? t('gGoodLuck') : s.last > 0 ? t('gYouWin', { amount: fmtLei(s.last + s.stake) }) : s.last === 0 ? t('gStakeBack') : t('gNothing');
   const kids = [el('div', { class: 'gm-slots-title', text: '★ GHOST SLOTS ★' }), reels, banner(msg, s.spins && s.last > 0 ? 'good' : '')];
   if (v.seat >= 0) {
-    const inp = stakeInput(v, 'stake', Math.min(s.stake, Math.max(1, Math.min(v.purse, Slots.MAX_STAKE))), Math.min(v.purse, Slots.MAX_STAKE));
-    const stake = () => readStake(v, 'stake', s.stake);
+    const top = Math.min(v.purse, Slots.MAX_STAKE);
+    const inp = stakeInput(v, 'stake', Math.min(s.stake, Math.max(1, top)), top);
+    const stake = () => readStake(v, 'stake', s.stake, 1, top);
     kids.push(el('div', { class: 'row gm-ctl' }, el('span', { class: 'muted', text: t('gStakeLabel') }), inp,
       el('button', { type: 'button', class: 'primary gm-big', id: 'gmSpin', text: '🎰 ' + t('gSpin'), disabled: v.purse < 1, onclick: () => v.play({ op: 'spin', v: stake() }) })));
   }
@@ -272,9 +281,10 @@ function blackjack(v) {
   const ctl = el('div', { class: 'row wrap gm-ctl' });
   const seat = v.seat;
   if (seat >= 0 && s.phase === 'bet' && !s.ready[seat]) {
-    const inp = stakeInput(v, 'bet', Math.min(v.ui.lastBet || 50, Math.max(1, v.purse)), v.purse);
+    const top = Math.min(v.purse, 100000);
+    const inp = stakeInput(v, 'bet', Math.min(v.ui.lastBet || 50, Math.max(1, top)), top);
     ctl.append(el('span', { class: 'muted', text: t('gStakeLabel') }), inp,
-      el('button', { type: 'button', class: 'primary', id: 'gmBet', text: t('bjBet'), disabled: v.purse < 1, onclick: () => { const b = readStake(v, 'bet', 50); v.ui.lastBet = b; v.play({ op: 'bet', v: b }); } }),
+      el('button', { type: 'button', class: 'primary', id: 'gmBet', text: t('bjBet'), disabled: v.purse < 1, onclick: () => { const b = readStake(v, 'bet', 50, 1, top); v.ui.lastBet = b; v.play({ op: 'bet', v: b }); } }),
       el('button', { type: 'button', text: t('bjSitOut'), onclick: () => v.play({ op: 'skip' }) }));
   } else if (s.phase === 'bet' && v.host && s.bets.some((b) => b > 0)) ctl.append(el('button', { type: 'button', class: 'primary', text: t('bjDealNow'), onclick: () => v.play({ op: 'deal' }) }));
   if (seat >= 0 && s.phase === 'play' && s.turn === seat) {
@@ -381,9 +391,10 @@ function poker(v) {
     if (owe <= 0) ctl.append(el('button', { type: 'button', class: 'primary gm-big', id: 'gmCheck', text: t('pkCheck'), onclick: () => v.play({ op: 'check' }) }));
     else ctl.append(el('button', { type: 'button', class: 'primary gm-big', id: 'gmCall', text: t('pkCall', { amount: fmtLei(Math.min(owe, s.stack[seat])) }), onclick: () => v.play({ op: 'call' }) }));
     if (most > s.current) {
-      const inp = stakeInput(v, 'raise', Math.min(Math.max(minTo, Number(v.ui.raise) || 0), most), most);
-      inp.min = Math.min(minTo, most);
-      ctl.append(inp, el('button', { type: 'button', class: 'gm-big', id: 'gmRaise', text: t('pkRaise'), onclick: () => v.play({ op: 'raise', v: readStake(v, 'raise', minTo) }) }),
+      const low = Math.min(minTo, most);
+      const inp = stakeInput(v, 'raise', Math.min(Math.max(minTo, Number(v.ui.raise) || 0), most), most, low);
+      inp.min = low;
+      ctl.append(inp, el('button', { type: 'button', class: 'gm-big', id: 'gmRaise', text: t('pkRaise'), onclick: () => v.play({ op: 'raise', v: readStake(v, 'raise', minTo, low, most) }) }),
         el('button', { type: 'button', class: 'danger gm-big', text: 'ALL IN', onclick: () => v.play({ op: 'allin' }) }));
     }
   }

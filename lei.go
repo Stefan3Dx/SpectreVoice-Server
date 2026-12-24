@@ -62,10 +62,12 @@ type leiGrant struct {
 	Balance int64  `json:"balance"`
 }
 
+const leiLogSQL = `SELECT l.at, l.by, COALESCE(a.name,''), l.to_uid, COALESCE(b.name,''), l.amount, l.reason, l.balance FROM lei_log l
+ LEFT JOIN users a ON a.uid = l.by LEFT JOIN users b ON b.uid = l.to_uid ORDER BY l.id DESC LIMIT ?`
+
 func (st *store) leiLog(limit int) []leiGrant {
 	out := []leiGrant{}
-	rows, err := st.db.Query(`SELECT l.at, l.by, COALESCE(a.name,''), l.to_uid, COALESCE(b.name,''), l.amount, l.reason, l.balance FROM lei_log l
- LEFT JOIN users a ON a.uid = l.by LEFT JOIN users b ON b.uid = l.to_uid ORDER BY l.id DESC LIMIT ?`, limit)
+	rows, err := st.rd.Query(leiLogSQL, limit)
 	if err != nil {
 		return out
 	}

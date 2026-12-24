@@ -88,6 +88,8 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
 
 // ====== The connection follows the session ======
 
+// Loaded after the welcome: the bus may be open already (its "open" came before this file did)
+if (bus.online) queueMicrotask(() => { hub.server({ t: 'open' }); schedule(); });
 on('bus:g', (m) => hub.handle(m));
 on('bus:gchat', (m) => hub.handle(m));
 on('bus:open', () => { hub.server({ t: 'open' }); schedule(); });
@@ -98,6 +100,8 @@ on('bus:down', () => schedule());
 on('bus:kept', (k) => { if (!k || !k.kind || k.kind === 'lei') schedule(); });
 // Where the bus was: the closing messages of a page that left go there if its own connection is already down
 let lastBus = null;
+// Loaded after the first welcome (app.js): take the bus as it is now, or the first leave has nowhere to send to
+if (S.token) lastBus = { token: S.token, space: bus.space || 'main' };
 on('app:welcome', (m) => {
   lastBus = { token: S.token, space: (typeof m?.space === 'string' && m.space) || (typeof m?.server?.space === 'string' && m.server.space) || 'main' };
   updateButton();
@@ -135,7 +139,9 @@ addEventListener('pagehide', () => { try { hub.leftServer(); } catch { /* going 
 
 export function openGames() {
   const root = el('div', { class: 'gm' });
-  dlg = openDialog({ title: t('gGames'), body: root, wide: true, cls: 'games', onclose: () => { dlg = null; } });
+  dlg = openDialog({ title: t('gGames'), body: root, wide: true, cls: 'games', onclose: () => { dlg = null; clearInterval(clockTimer); clockTimer = 0; } });
+  clearInterval(clockTimer);
+  clockTimer = setInterval(clockTick, 1000); // only while the dialog is open
   dlg.body = root;
   render(true);
 }
@@ -234,7 +240,7 @@ function tableView(tb) {
     host && tb.started && !tb.tour ? el('button', { type: 'button', class: 'small', id: 'gmAgain', text: t('gNewGame'), onclick: () => hub.again(tb.id) }) : null,
     seat >= 0 && tb.started && !over && R.turnBased(tb.kind) ? resignButton(tb, ui) : null,
     el('button', { type: 'button', class: 'small' + (talkOpen ? ' on' : ''), text: '💬', title: t('gTalk'), onclick: () => { talkOpen = !talkOpen; render(); } }),
-    el('button', { type: 'button', class: 'danger small', id: 'gmLeave', text: host ? t('gCloseTable') : seat >= 0 ? t('gLeaveTable') : t('gStopWatching'), onclick: () => { if (seat >= 0 || host) hub.leave(tb.id); else hub.open = null; render(); } }));
+    el('button', { type: 'button', class: 'danger small', id: 'gmLeave', text: host ? t('gCloseTable') : seat >= 0 ? t('gLeaveTable') : t('gStopWatching'), onclick: () => { if (seat >= 0 || host) { tableUi.delete(tb.id); hub.leave(tb.id); } else hub.open = null; render(); } }));
   const notes = [];
   if (tb.note) notes.push(el('div', { class: 'gm-note warn', text: tb.note }));
   if (st && Number.isInteger(st.resigned)) {
@@ -306,8 +312,9 @@ function talkPane(tb) {
 }
 
 // The clock's last minute counts down on screen
-setInterval(() => {
-  if (!dlg || !hub.open) return;
+let clockTimer = 0;
+function clockTick() {
+  if (!dlg || !hub.open || document.hidden) return;
   const tb = hub.tables.get(hub.open);
   if (tb?.state?.afk || (R.isParty(tb?.kind) && tb?.state?.dl > 0)) schedule();
-}, 1000);
+}

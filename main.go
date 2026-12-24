@@ -721,11 +721,10 @@ func (s *server) buildAPI(ip string, private bool) (*webrtc.API, error) {
 	// taken (a storm on its upload), and a share started straight at a high level collapsed on a weak upload
 	se.SetSRTPReplayProtectionWindow(srtpWindow)
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	// Candidates an app may give us: no link-local, multicast or unspecified addresses (no STUN sent to odd
-	// places; loopback stays, for an app on this same machine)
-	se.SetRemoteIPFilter(func(ip net.IP) bool {
-		return !(ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified())
-	})
+	// Candidates an app may give us: no loopback, link-local, multicast or unspecified addresses (no STUN sent
+	// to this machine's own services or to odd places). mDNS names are refused above (mDNS is off); private LAN
+	// ranges stay: people run this on a LAN.
+	se.SetRemoteIPFilter(remoteICEAllowed)
 	if s.udpMux != nil {
 		se.SetICEUDPMux(s.udpMux)
 	} else if err := se.SetEphemeralUDPPortRange(uint16(s.cfg.udpMin), uint16(s.cfg.udpMax)); err != nil {
@@ -779,6 +778,18 @@ func (s *server) publicICE(uid string) []map[string]any {
 
 // lookupIP: DNS (tests give their own answers).
 var lookupIP = net.LookupIP
+
+// iceAllowLoopback lets loopback candidates through: for a test that connects over 127.0.0.1 only.
+var iceAllowLoopback bool
+
+// remoteICEAllowed: may the server send STUN checks to a candidate address an app gave? (net.IP's checks see
+// through an IPv4-mapped IPv6 address.)
+func remoteICEAllowed(ip net.IP) bool {
+	if ip.IsLoopback() && !iceAllowLoopback {
+		return false
+	}
+	return !(ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified())
+}
 
 // resolvePublic takes an IP or a name (a DDNS address) and says whether it's a private (LAN) address.
 func resolvePublic(v string) (string, bool, error) {

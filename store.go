@@ -238,7 +238,7 @@ func (st *store) setRole(uid string, r role) error {
 
 func (st *store) userName(uid string) string {
 	var n string
-	_ = st.db.QueryRow(`SELECT name FROM users WHERE uid=?`, uid).Scan(&n)
+	_ = st.rd.QueryRow(`SELECT name FROM users WHERE uid=?`, uid).Scan(&n)
 	return n
 }
 

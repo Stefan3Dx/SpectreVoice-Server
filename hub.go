@@ -148,6 +148,17 @@ type liveStream struct {
 	Dev string `json:"-"`
 }
 
+// What the state op can change (to tell whether it did); h.mu held.
+type stateSnap struct {
+	mic, snd, away, talk bool
+	awayMsg              string
+	rtt, loss            int
+}
+
+func (ss *session) stateNow() stateSnap {
+	return stateSnap{ss.mic, ss.snd, ss.away, ss.talk, ss.awayMsg, ss.rtt, ss.loss}
+}
+
 func (ss *session) member() member {
 	return member{SID: ss.sid, UID: ss.uid, Name: ss.name, Ch: ss.ch, Role: ss.role, Roles: ss.roles, Client: ss.client, Mic: ss.mic, Snd: ss.snd, Away: ss.away, Talk: ss.talk, Whisp: ss.whispering,
 		AwayM: ss.awayMsg, RTT: ss.rtt, Loss: ss.loss, Since: ss.since, VMuted: ss.vmuted, Talker: ss.talker, Bot: ss.bot}
@@ -308,9 +319,16 @@ func (h *hub) toComm(comm int64, v any) {
 	h.broadcast(v, func(o *session) bool { return o.comm == comm })
 }
 
+// memberFrame is the "member" frame; its fields sit in the order the keys had as a map (sorted), so the bytes
+// are the same, with no map to build per update.
+type memberFrame struct {
+	M member `json:"m"`
+	T string `json:"t"`
+}
+
 // memberChanged tells ss's community about it; h.mu held.
 func (h *hub) memberChanged(ss *session) {
-	h.toComm(ss.comm, map[string]any{"t": "member", "m": ss.member()})
+	h.toComm(ss.comm, memberFrame{M: ss.member(), T: "member"})
 	h.channelsChanged() // a channel may have changed: the streams watched follow (watchch.go)
 }
 
@@ -744,7 +762,7 @@ func (h *hub) dispatch(ss *session, t string, m map[string]any) {
 		h.poke(ss, str(m, "uid"), str(m, "text"))
 	case "state":
 		h.mu.Lock()
-		was := [...]any{ss.mic, ss.snd, ss.away, ss.awayMsg, ss.rtt, ss.loss, ss.talk}
+		was := ss.stateNow()
 		if v, ok := boolOf(m, "mic"); ok {
 			ss.mic = v
 		}
@@ -769,7 +787,7 @@ func (h *hub) dispatch(ss *session, t string, m map[string]any) {
 		}
 		// Told to everyone only when something changed, and within the small budget; past it the update is held
 		// and sent once a moment later (never refused: the server must end up with the app's real state)
-		if was != [...]any{ss.mic, ss.snd, ss.away, ss.awayMsg, ss.rtt, ss.loss, ss.talk} {
+		if was != ss.stateNow() {
 			if h.staff(ss.uid) || ss.small.take(smallOpRate, smallOpBurst) {
 				h.memberChanged(ss)
 			} else {

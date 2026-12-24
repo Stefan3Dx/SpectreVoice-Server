@@ -68,7 +68,7 @@ func (h *hub) blocked(a, b string) bool {
 // blockedWith: everyone uid blocked or is blocked by, in one look (empty on an error, like blockedBetween).
 func (st *store) blockedWith(uid string) map[string]bool {
 	out := map[string]bool{}
-	rows, err := st.db.Query(`SELECT other FROM blocks WHERE uid=? UNION SELECT uid FROM blocks WHERE other=?`, uid, uid)
+	rows, err := st.rd.Query(`SELECT other FROM blocks WHERE uid=? UNION SELECT uid FROM blocks WHERE other=?`, uid, uid)
 	if err != nil {
 		return out
 	}
@@ -83,7 +83,7 @@ func (st *store) blockedWith(uid string) map[string]bool {
 }
 
 func (st *store) blocksOf(uid string) []string {
-	rows, err := st.db.Query(`SELECT other FROM blocks WHERE uid=? ORDER BY at`, uid)
+	rows, err := st.rd.Query(blocksOfSQL, uid)
 	if err != nil {
 		return []string{}
 	}
@@ -131,10 +131,17 @@ type dirPerson struct {
 	Seen    int64   `json:"seen,omitempty"`
 }
 
+// The member list's reads (on the read pool; each has an index: see TestReadQueryPlans).
+const (
+	dirMembersSQL = `SELECT u.uid, u.name, u.role, u.seen FROM memberships m JOIN users u ON u.uid=m.uid WHERE m.comm=?`
+	dirRolesSQL   = `SELECT uid, role FROM member_roles WHERE comm=? ORDER BY role`
+	blocksOfSQL   = `SELECT other FROM blocks WHERE uid=? ORDER BY at`
+)
+
 // directory: the space's people for asker, filtered by q (in the name), online first.
 func (h *hub) directory(asker, q string) (all []dirPerson, online int, err error) {
 	st := h.s.store
-	rows, err := st.db.Query(`SELECT u.uid, u.name, u.role, u.seen FROM memberships m JOIN users u ON u.uid=m.uid WHERE m.comm=?`, spaceID)
+	rows, err := st.rd.Query(dirMembersSQL, spaceID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -151,7 +158,7 @@ func (h *hub) directory(asker, q string) (all []dirPerson, online int, err error
 		hidden[o] = true
 	}
 	roles := map[string][]int64{}
-	if rr, err := st.db.Query(`SELECT uid, role FROM member_roles WHERE comm=? ORDER BY role`, spaceID); err == nil {
+	if rr, err := st.rd.Query(dirRolesSQL, spaceID); err == nil {
 		for rr.Next() {
 			var u string
 			var r int64
@@ -162,7 +169,7 @@ func (h *hub) directory(asker, q string) (all []dirPerson, online int, err error
 		rr.Close()
 	}
 	bots := map[string]bool{}
-	if br, err := st.db.Query(`SELECT uid FROM bots`); err == nil {
+	if br, err := st.rd.Query(`SELECT uid FROM bots`); err == nil {
 		for br.Next() {
 			var u string
 			if br.Scan(&u) == nil {

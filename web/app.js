@@ -20,7 +20,9 @@ import './dm.js';
 import './members.js';
 import './presence.js';
 import './soundboard.js'; import './music.js';
-import './games/ui.js';
+// The games (13 files) load once connected, not before the first paint: ui.js takes the bus as it is then
+let gamesLoad = null;
+on('app:welcome', () => { gamesLoad ??= import('./games/ui.js').catch((e) => { gamesLoad = null; console.warn('games', e); }); });
 import { openSettings } from './settings.js';
 import { icon, setIcon } from './icons.js';
 import { avatar, avatarPath, hueOf, initials } from './avatar.js';
