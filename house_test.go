@@ -522,3 +522,78 @@ func TestHouseBlackjackHoleCard(t *testing.T) {
 	}
 	mustRefuse(t, house(k, "b1", 0, map[string]any{"op": "next"}), "house", "gone")
 }
+
+// A new seat at a Blackjack table between rounds: only the keeper's, never a seated uid, never past the limit, never
+// with bets on or a hand being played; the shoe, the others' seats and the money stay as they were.
+func TestHouseBlackjackSeat(t *testing.T) {
+	withHouseRand(t, fixedRand{f: func(n int) int { return n - 1 }})
+	bt := newBusTest(t, nil, nil)
+	const sp = "bjseat"
+	k, x := bt.dial(sp, "K"), bt.dial(sp, "X")
+	seat := func(c *busConn, uid string) []map[string]any {
+		return c.do(map[string]any{"t": "house", "id": "b1", "seat": 0, "host": true, "m": map[string]any{"op": "seat", "uid": uid}, "ref": "s"})
+	}
+	first := housed(t, k.do(map[string]any{"t": "pot", "op": "open", "id": "b1", "kind": "BLACKJACK", "players": []any{"K"}}))["state"].(map[string]any)
+	// Not the keeper's table: refused
+	mustRefuse(t, seat(x, "N1"), "house", "owner")
+	// Duplicate uid, bad uid
+	mustRefuse(t, seat(k, "K"), "house", "seat")
+	mustRefuse(t, seat(k, ""), "house", "seat")
+	mustRefuse(t, seat(k, "a b"), "house", "seat")
+	// The betting not begun: seated; every per-seat array grows by one, the shoe is the same
+	before := first
+	r := housed(t, seat(k, "N1"))
+	st := r["state"].(map[string]any)
+	if st["phase"] != "bet" || st["left"] != before["left"] {
+		t.Fatal(st)
+	}
+	for _, f := range []string{"hands", "bets", "ready", "done", "result", "outcome", "left"} {
+		if f == "left" {
+			continue // "left" in the public state is the shoe's count; the seat flags are in the secret
+		}
+		if l := st[f].([]any); len(l) != 2 {
+			t.Fatalf("%s: %v", f, l)
+		}
+	}
+	if st["ready"].([]any)[1] != false || st["bets"].([]any)[1] != 0.0 || st["bets"].([]any)[0] != 0.0 {
+		t.Fatal(st)
+	}
+	// The new seat plays at once, within what it allowed
+	mustTake(t, x.do(map[string]any{"t": "pot", "op": "allow", "id": "b1", "keeper": "K", "n": 300.0}))
+	n1 := bt.dial(sp, "N1")
+	mustTake(t, n1.do(map[string]any{"t": "pot", "op": "allow", "id": "b1", "keeper": "K", "n": 300.0}))
+	r = housed(t, house(k, "b1", 1, map[string]any{"op": "bet", "v": 50.0}))
+	if r["state"].(map[string]any)["bets"].([]any)[1] != 50.0 || bt.purse(sp, "N1") != 950 {
+		t.Fatal(r, bt.purse(sp, "N1"))
+	}
+	// A bet is on: no seat until the round is over
+	mustRefuse(t, seat(k, "N2"), "house", "seat")
+	r = housed(t, house(k, "b1", 0, map[string]any{"op": "bet", "v": 10.0}))
+	cur := r["state"].(map[string]any)
+	for i := 0; i < 8 && cur["phase"] == "play"; i++ {
+		turn := int(cur["turn"].(float64))
+		cur = housed(t, house(k, "b1", turn, map[string]any{"op": "stand"}))["state"].(map[string]any)
+	}
+	if cur["phase"] != "done" {
+		t.Fatal(cur)
+	}
+	r = housed(t, seat(k, "N2"))
+	if l := r["state"].(map[string]any)["hands"].([]any); len(l) != 3 {
+		t.Fatal(l)
+	}
+	// The table is full at 6
+	for i, u := range []string{"N3", "N4", "N5"} {
+		housed(t, seat(k, u))
+		_ = i
+	}
+	mustRefuse(t, seat(k, "N6"), "house", "seat")
+	// Money: the purses are as before (a seat moves no Lei), and the next round deals the six seats
+	housed(t, house(k, "b1", 0, map[string]any{"op": "next"}))
+	r = housed(t, house(k, "b1", 5, map[string]any{"op": "skip"}))
+	if l := r["state"].(map[string]any)["bets"].([]any); len(l) != 6 {
+		t.Fatal(l)
+	}
+	// Only Blackjack: a Roulette table has no seat to give
+	mustTake(t, k.do(map[string]any{"t": "pot", "op": "open", "id": "r1", "kind": "ROULETTE", "players": []any{"K"}}))
+	mustRefuse(t, k.do(map[string]any{"t": "house", "id": "r1", "seat": 0, "host": true, "m": map[string]any{"op": "seat", "uid": "N1"}, "ref": "s"}), "house", "seat")
+}

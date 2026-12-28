@@ -62,7 +62,7 @@ var (
 )
 
 // What the state message tells the apps this server can do.
-var busOps = []string{"add", "incr", "buy", "play", "report", "wipe-me", "pot", "house", "lei"}
+var busOps = []string{"add", "incr", "buy", "play", "report", "wipe-me", "pot", "house", "house-seat", "lei"}
 
 // Kinds only the server itself writes: the game tables' pots (pots.go).
 var busServerKinds = map[string]bool{"pots": true}

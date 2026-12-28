@@ -9,6 +9,9 @@ package main
 //	                                                          there is, for a seat out of time)
 //	-> {"t":"housed","id","ref","state","pay":{seat:n},"profit":{seat:n},"over":[…]|null,"played":[…]}   to the keeper
 //	-> {"t":"error","op":"house","why":"move|funds|allow|gone|owner"}   not taken (gone: no game here, open it again)
+//	<- {"t":"house","id","seat":0,"m":{"op":"seat","uid"},"ref"}   (keeper, ops "house-seat") a new seat at the end for uid at a
+//	                                                          Blackjack table between rounds: -> "housed" with the state, or
+//	                                                          error why "seat" (nothing changes)
 //
 // A stake goes from the purse into the pot (within the player's allowance, unless the player is the keeper); when the
 // hand or spin is settled, the stake comes back from the pot with the win (minted), or the pot keeps it (burnt). The
@@ -18,6 +21,7 @@ package main
 import (
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -101,6 +105,17 @@ func (b *bus) houseOp(sp *busSpace, c *busClient, m map[string]any) {
 		refuse("gone", "the game isn't here any more: open it again")
 		return
 	}
+	if op, _ := mv["op"].(string); op == "seat" {
+		uid, _ := mv["uid"].(string)
+		if !houseSeatIn(ht, uid) {
+			refuse("seat", "no seat to give now")
+			return
+		}
+		p.At = time.Now().UnixMilli()
+		sp.putPot(id, p)
+		c.send(ht.reply(id, m["ref"], nil))
+		return
+	}
 	if seat < 0 || seat >= len(ht.seats) {
 		refuse("move", "no such seat")
 		return
@@ -146,6 +161,34 @@ func (b *bus) houseOp(sp *busSpace, c *busClient, m map[string]any) {
 	p.At = time.Now().UnixMilli()
 	sp.putPot(id, p)
 	c.send(ht.reply(id, m["ref"], o))
+}
+
+// houseSeatIn: a new seat for uid at a Blackjack table between rounds (the round over and not dealt again, or the
+// betting not begun: no bet on yet). False, nothing changed, for anything else: another game, a seated uid, a full
+// table, a round under way, bets already on. The shoe, the dealer's rule and the payouts are not touched; the new
+// seat bet nothing and the others' seats keep their numbers (b.mu held).
+func houseSeatIn(ht *houseTable, uid string) bool {
+	if ht.kind != "BLACKJACK" || ht.sec == nil || !safeID.MatchString(uid) || slices.Contains(ht.seats, uid) || len(ht.seats) >= houseKinds[ht.kind] {
+		return false
+	}
+	s := bjDecode(ht.sec)
+	n := len(ht.seats)
+	if len(s.hands) != n || len(s.bets) != n || len(s.ready) != n || len(s.done) != n || len(s.result) != n || len(s.outcome) != n || len(s.left) != n {
+		return false
+	}
+	if s.phase != "done" && (s.phase != "bet" || bjAnyBet(s)) {
+		return false
+	}
+	s.hands = append(s.hands, []int{})
+	s.bets = append(s.bets, 0)
+	s.ready = append(s.ready, false)
+	s.done = append(s.done, false)
+	s.result = append(s.result, 0)
+	s.outcome = append(s.outcome, "")
+	s.left = append(s.left, false)
+	ht.seats = append(ht.seats, uid)
+	ht.st, ht.sec = jsonNorm(bjPublic(s)), jsonNorm(bjEncode(s))
+	return true
 }
 
 // houseSettle moves the chips o says: stakes into the pot (or back out), and at the settle the wins (the stake from

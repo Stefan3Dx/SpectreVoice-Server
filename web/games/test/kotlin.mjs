@@ -84,7 +84,7 @@ function unpack(g) {
   }
 }
 
-let games = 0, moves = 0, skipped = 0, taken = 0;
+let games = 0, moves = 0, skipped = 0, taken = 0, grown = 0;
 const bad = [];
 for (const g of rec.games) {
   games++;
@@ -134,6 +134,25 @@ for (const g of rec.games) {
     const st = step.out.final ? { ...step.out.state, final: true } : step.out.state;
     if (!R.validState(g.kind, st, g.n)) bad.push(where + ': the Kotlin state is refused by the web check');
     for (const seat of R.waitingOn(g.kind, st, step.out.secret ?? step.in.secret)) if (seat < 0 || seat >= g.n) bad.push(where + ': waiting on ' + seat);
+    // JOIN: the PC keeper seats a waiting player between two rounds (sv-games `seat_in`): the state a Kotlin game left at the
+    // results, every per-seat list one longer, is read by the web for n + 1 players and played on to the next round
+    if ((g.kind === 'TRIVIA' || g.kind === 'HANGMAN') && st.ph === 'res' && !step.out.final) {
+      grown++;
+      const gs = JSON.parse(JSON.stringify(st));
+      for (const [k, fill] of g.kind === 'TRIVIA' ? [['sc', 0], ['picks', -1], ['gain', 0]] : [['sc', 0]]) {
+        const l = Array.isArray(gs[k]) ? gs[k].slice(0, g.n) : [];
+        while (l.length < g.n) l.push(fill);
+        gs[k] = [...l, fill];
+      }
+      const more = [...players, { uid: 'u' + g.n, name: 'P' + g.n }];
+      if (!R.validState(g.kind, gs, g.n + 1)) bad.push(where + ': the grown state is refused by the web check');
+      const nx = R.move(g.kind, gs, step.out.secret, -1, { op: 'tick' }, { players: more, host: true, purse: () => 0 }, { nextInt: () => 0 }, gs.dl);
+      if (nx === null || typeof nx === 'string') bad.push(where + ': the grown state is not played on: ' + nx);
+      else {
+        if (nx.state.sc.length !== g.n + 1 || !nx.state.sc.slice(0, g.n).every((v, i) => v === st.sc[i]) || nx.state.sc[g.n] !== 0) bad.push(where + ': scores after the grown round: ' + JSON.stringify(nx.state.sc));
+        if (!R.validState(g.kind, nx.final ? { ...nx.state, final: true } : nx.state, g.n + 1)) bad.push(where + ': the next round is refused by the web check');
+      }
+    }
   }
 }
 for (const f of rec.forfeits) {
@@ -145,4 +164,4 @@ if (bad.length) {
   console.error(`${bad.length} differences`);
   process.exit(1);
 }
-console.log(`OK ${games} games, ${moves} moves (${taken} taken, the rest refused by both; ${skipped} blackjack reshuffles skipped)`);
+console.log(`OK ${games} games, ${moves} moves (${taken} taken, the rest refused by both; ${skipped} blackjack reshuffles skipped; ${grown} party results grown by a seat and played on)`);
