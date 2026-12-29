@@ -147,13 +147,23 @@ files and settings are here and nowhere else. What leaves it, and only when you 
 `/etc/spectrevoice/server.env` (see [deploy/server.env.example](deploy/server.env.example)), then
 `systemctl restart spectrevoice`.
 
+## Shared files
+
+Any file type, up to `SV_FILE_MAX_MB` (1024 MB by default) each, kept `SV_FILE_DAYS` (30). Limits: `SV_FILE_QUOTA_MB` (all
+together, 20480), `SV_FILE_USER_MB` (one person, 5120), `SV_FILE_SPACE_MB` (one space, 0 = only the total) and
+`SV_FILE_FREE_MB` (an upload that would leave the disk with less than this free is refused, 4096). A file goes up in
+one request and is streamed to disk (no chunking or resume; the time allowed grows with the size, up to 24 hours). A
+reverse proxy needs no body size limit; Caddy's default has none. Installs that still have the old shipped values
+(100 / 5120 / 1024) get the new ones; `SV_FILE_LIMITS=keep` keeps what is written.
+
 ## Backups
 
 The server backs itself up every day at `SV_BACKUP_HOUR` (3 AM, server time; `-1` turns it off) into
 `SV_BACKUP_DIR` (`/var/lib/spectrevoice/backups`) and keeps the newest `SV_BACKUP_KEEP` (14). Each backup is one
 `spectrevoice-backup-YYYYMMDD-HHMMSS.tar.gz`: a consistent copy of the database (SQLite `VACUUM INTO`, taken while
-the server runs), every file of the data folder (shared files, channel files, Lei and profiles, the TV playlist, the
-server's keys) and `server.env`. It holds the server's secrets: the file is `0600` in a `0700` folder, readable only
+the server runs), the data folder (Lei and profiles, the TV playlist, the server's keys; the shared files and channel
+files only with `SV_BACKUP_FILES=true`: they can be many GB and don't compress, and a restore leaves the live ones in
+place) and `server.env`. It holds the server's secrets: the file is `0600` in a `0700` folder, readable only
 by the `spectrevoice` user; copy it somewhere safe the same way. The update cache and the downloaded Plus program are
 left out. The admin panel shows the last backup (*Tools › Backup*). A folder outside `/var/lib/spectrevoice` needs
 `ReadWritePaths=` for the service (install.sh adds it).

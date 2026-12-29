@@ -13,6 +13,7 @@ import { t } from './i18n.js';
 import { setView, notify } from './chat.js';
 import { avatar } from './avatar.js';
 import * as E from './e2e.js';
+import { uploadVerdict, fileMax, DM_WEB_CAP } from './filelimit.js';
 import { openFile, forgetFiles, cachedFile, previewRefused, PREVIEW_CAP, PREVIEW_SAYS } from './dmfiles.js';
 
 
@@ -306,6 +307,9 @@ on('blocks', (m) => { D.blocks = new Set(m.items || []); tabs(); emit('app:block
 
 async function sendFile(peer, file) {
   if (!file) return;
+  // the whole file is encrypted in memory: bigger ones go from the app (and the server's own limit is checked too)
+  const why = uploadVerdict(file.size, fileMax(), true);
+  if (why) { toast(t(why, { name: file.name, max: why === 'dmWebCap' ? fmtSize(DM_WEB_CAP) : fmtSize(fileMax()) }), true); return; }
   const bar = el('div', { class: 'upload' }, el('span', { class: 'fname', text: '🔒 ' + file.name }), el('progress', { max: 1, value: 0 }));
   $('dmUploads').append(bar);
   try {
@@ -328,6 +332,7 @@ function fileCard(att, box) {
   const card = el('a', { class: 'filecard', href: '#', rel: 'noopener' }, el('span', { text: '🔒📎' }), el('span', { class: 'fname', text: att.name }), el('span', { class: 'muted small', text: fmtSize(att.size) + ' · ' + t('download') }));
   card.onclick = async (ev) => {
     ev.preventDefault();
+    if (att.size > DM_WEB_CAP) { toast(t('dmWebCap', { name: att.name, max: fmtSize(DM_WEB_CAP) }), true); return; }
     try {
       const u = await openFile(att);
       if (!u) return;

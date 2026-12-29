@@ -50,13 +50,20 @@ const (
 // What a backup leaves out of the data folder (top-level names).
 var backupSkip = map[string]bool{"spectre.db": true, "spectre.db-wal": true, "spectre.db-shm": true, "updates": true, "bin": true, lockName: true}
 
+// The shared files (chat files, channel files) can be many GB and don't compress: a backup leaves them out unless
+// SV_BACKUP_FILES=true (the manifest says so, and a restore then leaves the live ones in place).
+var sharedFileDirs = map[string]bool{"files": true, "channel-files": true}
+
+func backupWithFiles() bool { return envBool("SV_BACKUP_FILES", false) }
+
 type backupManifest struct {
-	Version  string   `json:"version"`
-	Created  int64    `json:"created"`
-	DBSHA256 string   `json:"db_sha256"`
-	Files    int      `json:"files"`
-	Env      bool     `json:"env,omitempty"`
-	Skipped  []string `json:"skipped,omitempty"`
+	FilesExcluded bool     `json:"files_excluded,omitempty"`
+	Version       string   `json:"version"`
+	Created       int64    `json:"created"`
+	DBSHA256      string   `json:"db_sha256"`
+	Files         int      `json:"files"`
+	Env           bool     `json:"env,omitempty"`
+	Skipped       []string `json:"skipped,omitempty"`
 }
 
 // backupInfo: what the admin panel shows.
@@ -254,7 +261,8 @@ func makeBackup(db *sql.DB, data, dir string, keep int) (string, error) {
 	}()
 	gz := gzip.NewWriter(out)
 	tw := tar.NewWriter(gz)
-	man := backupManifest{Version: version, Created: time.Now().UnixMilli(), DBSHA256: sum}
+	withFiles := backupWithFiles()
+	man := backupManifest{Version: version, Created: time.Now().UnixMilli(), DBSHA256: sum, FilesExcluded: !withFiles}
 	if err := tarFile(tw, dbCopy, backupDBName); err != nil {
 		return "", err
 	}
@@ -270,7 +278,7 @@ func makeBackup(db *sql.DB, data, dir string, keep int) (string, error) {
 			return nil
 		}
 		top := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
-		if p == absDir || strings.HasPrefix(p, absDir+string(filepath.Separator)) || backupSkip[top] || strings.HasPrefix(top, "before-restore-") || strings.HasPrefix(top, ".restore-") || strings.Contains(d.Name(), ".tmp-") {
+		if p == absDir || strings.HasPrefix(p, absDir+string(filepath.Separator)) || backupSkip[top] || (!withFiles && sharedFileDirs[top]) || strings.HasPrefix(top, "before-restore-") || strings.HasPrefix(top, ".restore-") || strings.Contains(d.Name(), ".tmp-") {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -327,6 +335,7 @@ func makeBackup(db *sql.DB, data, dir string, keep int) (string, error) {
 
 // estimateBackup: the data folder's size (less what's left out), as a guess at what a backup needs.
 func estimateBackup(data, dir string) int64 {
+	withFiles := backupWithFiles()
 	absDir, _ := filepath.Abs(dir)
 	var n int64
 	_ = filepath.WalkDir(data, func(p string, d fs.DirEntry, err error) error {
@@ -334,6 +343,9 @@ func estimateBackup(data, dir string) int64 {
 			return nil
 		}
 		if ap, _ := filepath.Abs(p); ap == absDir {
+			return filepath.SkipDir
+		}
+		if rel, _ := filepath.Rel(data, p); d.IsDir() && !withFiles && sharedFileDirs[filepath.ToSlash(rel)] {
 			return filepath.SkipDir
 		}
 		if d.Type().IsRegular() {
@@ -485,6 +497,9 @@ func restoreBackup(data, backupDir, file string) (string, error) {
 		}
 		if abs, _ := filepath.Abs(filepath.Join(data, n)); abs == backups || n == "backups" {
 			continue // the backups stay where they are
+		}
+		if man.FilesExcluded && sharedFileDirs[n] {
+			continue // the backup has none of them: the live ones stay, so links and channel files keep working
 		}
 		if err := os.Rename(filepath.Join(data, n), filepath.Join(aside, n)); err != nil {
 			return aside, err

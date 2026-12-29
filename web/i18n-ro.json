@@ -515,5 +515,7 @@
  "dmYouBlocked": "L-ai blocat pe {name}: nu vă puteți scrie privat.",
  "maxVolume": "Volum maxim",
  "maxVolumeNote": "Nicio voce nu iese mai tare de atât: o tuse sau un țipăt e dat mai încet pe loc (stream-urile își păstrează volumul lor).",
- "maxOff": "oprit"
+ "maxOff": "oprit",
+ "fileTooBig": "{name} e prea mare: serverul acceptă fișiere de cel mult {max}.",
+ "dmWebCap": "{name} depășește {max}: trimite din aplicație fișierele private mai mari."
 }

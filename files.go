@@ -28,12 +28,18 @@ type fileStore struct {
 	quota   int64 // bytes all files may take together (0: no limit)
 	// bytes one space (community) may take (0: no limit); files say theirs in <id>/.space
 	spaceQuota int64
+	// bytes one person may keep in live files (0: no limit); each upload says its uid in <id>/.by
+	userQuota int64
+	// the disk's free bytes a new upload must leave (0: not checked): a full disk takes the whole server down
+	freeMin int64
 
 	mu        sync.Mutex
 	used      int64 // bytes on disk, as last counted plus what was uploaded since
 	reserved  int64 // bytes promised to uploads still going
 	spaceUsed map[string]int64
 	spaceRes  map[string]int64
+	userUsed  map[string]int64
+	userRes   map[string]int64
 	// uploading: the folders (ids) of uploads still going: their bytes are in reserved (then in used, by done), so
 	// recount leaves them out
 	uploading map[string]bool
@@ -55,9 +61,57 @@ const (
 	defUpPerIP   = 6
 	defUpIdle    = 30 * time.Second
 	defUpGrace   = 20 * time.Second
-	defUpMinRate = 16 << 10 // a 100 MB file needs ~116 KB/s to finish within the 15 minutes anyway
-	upMaxTime    = 15 * time.Minute
+	defUpMinRate = 16 << 10         // a 100 MB file needs ~116 KB/s to finish within the 15 minutes anyway
+	upMaxTime    = 15 * time.Minute // the least an upload may take in all
+	upMaxLong    = 24 * time.Hour   // and the most, however big the file
+	upAssumeRate = defUpMinRate     // bytes a second a big upload is given time for: the rate floor itself
 )
+
+// uploadDeadline: how long an upload of want bytes may take in all: want at upAssumeRate, between 15 minutes and
+// 24 hours (1 GB at the 16 KB/s floor is ~18 hours), so any upload above the rate floor has time to finish. The idle cut and the rate floor still end a stalled one much sooner.
+func uploadDeadline(want int64) time.Duration {
+	d := time.Duration(want/upAssumeRate) * time.Second
+	return min(max(d, upMaxTime), upMaxLong)
+}
+
+// sealedExt: the name a DM attachment goes up under (sealed with STREAM: 16 bytes per 64 KiB piece on top)
+const sealedExt = ".sve"
+
+// uploadLimit: the most bytes an upload under name may have: the cap, and for a sealed file the STREAM overhead
+// on top (a file at the cap, sealed, would else be refused).
+func uploadLimit(max int64, name string) int64 {
+	if strings.HasSuffix(name, sealedExt) {
+		return max + max/4096 + 64<<10
+	}
+	return max
+}
+
+// freeBytesFn: a var so tests can pretend the disk is nearly full.
+var freeBytesFn = freeBytes
+
+// diskLow: true when taking want more bytes would leave dir's disk with less than freeMin free.
+// The bytes other uploads still going have reserved (fs's own, and other: the other store's) count as taken
+// already, so uploads starting together can't each pass on the same free space.
+func (fs *fileStore) diskLow(dir string, want, other int64) bool {
+	if fs.freeMin <= 0 {
+		return false
+	}
+	free, ok := freeBytesFn(dir)
+	fs.mu.Lock()
+	res := fs.reserved
+	fs.mu.Unlock()
+	return ok && free-res-other-want < fs.freeMin
+}
+
+// reservedNow: the bytes uploads still going hold (nil-safe).
+func (fs *fileStore) reservedNow() int64 {
+	if fs == nil {
+		return 0
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return fs.reserved
+}
 
 func orDef[T int | int64 | time.Duration](v, def T) T {
 	if v > 0 {
@@ -96,7 +150,7 @@ func (fs *fileStore) leave(uid, ip string) {
 var errSlowUpload = errors.New("too slow")
 
 // upReader reads an upload's body under a moving deadline: a connection silent for idle ends, so does one whose
-// average rate after grace is under minRate, and all of it within upMaxTime. Each of those would otherwise hold
+// average rate after grace is under minRate, and all of it within uploadDeadline. Each of those would otherwise hold
 // its reservation (up to the largest file) for the whole 15 minutes.
 type upReader struct {
 	r               io.Reader
@@ -107,10 +161,10 @@ type upReader struct {
 	n               int64
 }
 
-func (fs *fileStore) newUpReader(w http.ResponseWriter, r io.Reader) *upReader {
+func (fs *fileStore) newUpReader(w http.ResponseWriter, r io.Reader, want int64) *upReader {
 	now := time.Now()
 	return &upReader{r: r, rc: http.NewResponseController(w), idle: orDef(fs.upIdle, defUpIdle), grace: orDef(fs.upGrace, defUpGrace),
-		minRate: orDef(fs.upMinRate, defUpMinRate), start: now, end: now.Add(upMaxTime)}
+		minRate: orDef(fs.upMinRate, defUpMinRate), start: now, end: now.Add(uploadDeadline(want))}
 }
 
 func (u *upReader) Read(p []byte) (int, error) {
@@ -131,14 +185,19 @@ func (u *upReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-const spaceMark = ".space"
+const (
+	spaceMark = ".space"
+	byMark    = ".by" // the uid of whoever uploaded (for the per-person quota)
+)
 
 // usage adds up, in one walk, the shared files' sizes (all of them) and each space's (by the mark in each upload's
 // folder; "" for files without one), leaving out the upload folders in skip.
-func (fs *fileStore) usage(skip map[string]bool) (int64, map[string]int64) {
+func (fs *fileStore) usage(skip map[string]bool) (int64, map[string]int64, map[string]int64) {
 	var n int64
 	per := map[string]int64{}
+	perUser := map[string]int64{}
 	spaceOf := map[string]string{} // an upload's folder: its space
+	byOf := map[string]string{}    // and its uploader
 	_ = filepath.WalkDir(fs.dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -155,10 +214,13 @@ func (fs *fileStore) usage(skip map[string]bool) (int64, map[string]int64) {
 					space = string(b)
 				}
 				spaceOf[p] = space
+				if b, err := os.ReadFile(filepath.Join(p, byMark)); err == nil {
+					byOf[p] = string(b)
+				}
 			}
 			return nil
 		}
-		if d.Name() == spaceMark { // the marks aren't files people shared
+		if d.Name() == spaceMark || d.Name() == byMark { // the marks aren't files people shared
 			return nil
 		}
 		info, err := d.Info()
@@ -169,9 +231,12 @@ func (fs *fileStore) usage(skip map[string]bool) (int64, map[string]int64) {
 		if space, ok := spaceOf[parent]; ok {
 			per[space] += info.Size()
 		}
+		if by := byOf[parent]; by != "" {
+			perUser[by] += info.Size()
+		}
 		return nil
 	})
-	return n, per
+	return n, per, perUser
 }
 
 // recount sets used from what's really on disk, without the uploads still going (they're in reserved, and done
@@ -180,7 +245,7 @@ func (fs *fileStore) usage(skip map[string]bool) (int64, map[string]int64) {
 func (fs *fileStore) recount() {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	fs.used, fs.spaceUsed = fs.usage(fs.uploading)
+	fs.used, fs.spaceUsed, fs.userUsed = fs.usage(fs.uploading)
 }
 
 // begin marks upload folder id as being written (recount leaves it out until done).
@@ -195,6 +260,11 @@ func (fs *fileStore) begin(id string) {
 
 // reserve promises an upload n bytes of the quota (and of its space's); false when they don't fit.
 func (fs *fileStore) reserve(space string, n int64) bool {
+	return fs.reserveFor(space, "", n)
+}
+
+// reserveFor: reserve, and for uid (when not "") the per-person quota too.
+func (fs *fileStore) reserveFor(space, uid string, n int64) bool {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.quota > 0 && fs.used+fs.reserved+n > fs.quota {
@@ -209,14 +279,30 @@ func (fs *fileStore) reserve(space string, n int64) bool {
 	if space != "" && fs.spaceQuota > 0 && fs.spaceUsed[space]+fs.spaceRes[space]+n > fs.spaceQuota {
 		return false
 	}
+	if uid != "" && fs.userQuota > 0 {
+		if fs.userUsed[uid]+fs.userRes[uid]+n > fs.userQuota {
+			return false
+		}
+	}
+	if fs.userRes == nil {
+		fs.userRes = map[string]int64{}
+	}
 	fs.reserved += n
 	fs.spaceRes[space] += n
+	if uid != "" {
+		fs.userRes[uid] += n
+	}
 	return true
 }
 
 // done ends an upload's reservation (its folder id, "" when it made none); kept is how many bytes it really left on
 // disk. In the same step it stops being left out of recount.
 func (fs *fileStore) done(id, space string, reserved, kept int64) {
+	fs.doneFor(id, space, "", reserved, kept)
+}
+
+// doneFor: done, with the uploader (reserved by reserveFor).
+func (fs *fileStore) doneFor(id, space, uid string, reserved, kept int64) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.spaceUsed == nil {
@@ -229,6 +315,16 @@ func (fs *fileStore) done(id, space string, reserved, kept int64) {
 	fs.used += kept
 	fs.spaceRes[space] -= reserved
 	fs.spaceUsed[space] += kept
+	if uid != "" {
+		if fs.userUsed == nil {
+			fs.userUsed = map[string]int64{}
+		}
+		fs.userRes[uid] -= reserved
+		if fs.userRes[uid] <= 0 {
+			delete(fs.userRes, uid)
+		}
+		fs.userUsed[uid] += kept
+	}
 	delete(fs.uploading, id)
 }
 
@@ -287,7 +383,8 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "POST the file", http.StatusMethodNotAllowed)
 		return
 	}
-	maxSize := min(fs.maxSize, s.limits().FileMB<<20)
+	name := cleanFileName(r.URL.Query().Get("name"))
+	maxSize := uploadLimit(min(fs.maxSize, s.limits().FileMB<<20), name)
 	if r.ContentLength > maxSize {
 		http.Error(w, "too big", http.StatusRequestEntityTooLarge)
 		return
@@ -310,13 +407,16 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if !s.knownSpace(space) {
 		space = mainSpace
 	}
-	if !fs.reserve(space, want) {
+	if fs.diskLow(fs.dir, want, s.chfiles.pendingBytes()) {
+		http.Error(w, "the server's disk is nearly full", http.StatusInsufficientStorage)
+		return
+	}
+	if !fs.reserveFor(space, uid, want) {
 		http.Error(w, "the server's space for files is full", http.StatusInsufficientStorage)
 		return
 	}
 	kept, id := int64(0), ""
-	defer func() { fs.done(id, space, want, kept) }()
-	name := cleanFileName(r.URL.Query().Get("name"))
+	defer func() { fs.doneFor(id, space, uid, want, kept) }()
 	idb := make([]byte, 16)
 	if _, err := rand.Read(idb); err != nil {
 		http.Error(w, "no randomness", 500)
@@ -333,6 +433,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if space != "" {
 		_ = os.WriteFile(filepath.Join(dir, spaceMark), []byte(space), 0o644)
 	}
+	_ = os.WriteFile(filepath.Join(dir, byMark), []byte(uid), 0o644)
 	path := filepath.Join(dir, name)
 	f, err := os.Create(path)
 	if err != nil {
@@ -340,7 +441,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A trickling or stalled upload can't hold its reserved space for long
-	n, err := io.Copy(f, http.MaxBytesReader(w, io.NopCloser(fs.newUpReader(w, r.Body)), maxSize))
+	n, err := io.Copy(f, http.MaxBytesReader(w, io.NopCloser(fs.newUpReader(w, r.Body, want)), maxSize))
 	f.Close()
 	if err != nil {
 		os.RemoveAll(dir)
@@ -375,7 +476,7 @@ func (s *server) handleFile(w http.ResponseWriter, r *http.Request) {
 	path := filepath.Join(fs.dir, parts[0], parts[1])
 	ext := strings.ToLower(filepath.Ext(parts[1]))
 	ct := mime.TypeByExtension(ext)
-	inline := map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".mp4": true, ".webm": true, ".mp3": true, ".ogg": true, ".pdf": true, ".txt": true}[ext]
+	inline := map[string]bool{".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".mp4": true, ".webm": true, ".mp3": true, ".ogg": true, ".pdf": true, ".txt": true}[ext]
 	if ct == "" || !inline {
 		ct = "application/octet-stream"
 	}
@@ -424,4 +525,25 @@ func (fs *fileStore) sweep() {
 		fs.recount()
 		time.Sleep(time.Hour)
 	}
+}
+
+// The limits older installs wrote into server.env (install.sh copied server.env.example): 100 MB a file, 5120 MB
+// in all, 1024 MB a space. All three together are the old shipped defaults, not a choice, so they give way to the
+// new ones (1024 / 20480 / no space limit) unless SV_FILE_LIMITS=keep says they are meant. Any other value stays.
+const (
+	oldFileMB, oldFileQuotaMB, oldFileSpaceMB = 100, 5120, 1024
+	newFileMB, newFileQuotaMB, newFileSpaceMB = 1024, 20480, 0
+)
+
+// legacyFileLimits swaps the old trio for the new defaults; true when it did (and logs it once).
+func legacyFileLimits(cfg *config, keep string) bool {
+	if strings.EqualFold(strings.TrimSpace(keep), "keep") {
+		return false
+	}
+	if cfg.fileMB != oldFileMB || cfg.fileQuota != oldFileQuotaMB || cfg.fileSpaceMB != oldFileSpaceMB {
+		return false
+	}
+	cfg.fileMB, cfg.fileQuota, cfg.fileSpaceMB = newFileMB, newFileQuotaMB, newFileSpaceMB
+	log.Printf("files: the old default limits (100 / 5120 / 1024 MB) are now %d / %d / no space limit; SV_FILE_LIMITS=keep keeps the old ones", newFileMB, newFileQuotaMB)
+	return true
 }

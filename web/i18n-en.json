@@ -515,5 +515,7 @@
  "dmYouBlocked": "You blocked {name}: no private messages either way.",
  "maxVolume": "Max volume",
  "maxVolumeNote": "No voice comes out louder than this: a cough or a shout is turned down at once (streams keep their own volume).",
- "maxOff": "off"
+ "maxOff": "off",
+ "fileTooBig": "{name} is too big: this server takes files up to {max}.",
+ "dmWebCap": "{name} is over {max}: send bigger private files from the app."
 }

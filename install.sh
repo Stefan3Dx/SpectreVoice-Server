@@ -669,6 +669,17 @@ if [[ $FIRST -eq 0 ]]; then
   fi
 fi
 
+# The old shipped file limits (all three exactly 100 / 5120 / 1024, as install.sh used to copy them) are not a choice:
+# they become 1024 / 20480 / no space limit, so the file says what the server does (the binary does the same at
+# start). Any other value is kept; SV_FILE_LIMITS=keep keeps these too.
+if [[ $FIRST -eq 0 ]] && ! grep -qE '^SV_FILE_LIMITS=keep' "$ENVF"   && grep -qE '^SV_FILE_MAX_MB=100$' "$ENVF" && grep -qE '^SV_FILE_QUOTA_MB=5120$' "$ENVF" && grep -qE '^SV_FILE_SPACE_MB=1024$' "$ENVF"; then
+  cp -p "$ENVF" "$ENVF.bak-$(date +%Y%m%d-%H%M%S)"
+  setenv SV_FILE_MAX_MB 1024
+  setenv SV_FILE_QUOTA_MB 20480
+  setenv SV_FILE_SPACE_MB 0
+  say "Shared files: 1024 MB a file, 20480 MB in all (were 100 / 5120 / 1024). To keep the old limits put SV_FILE_LIMITS=keep in $ENVF and the three old values back."
+fi
+
 if [[ $FIRST -eq 1 ]]; then
   WANIP=$(curl -fsS4 --max-time 5 https://api.ipify.org 2>/dev/null || true)
   # ---- Step 2: name and contact ----

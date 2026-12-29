@@ -87,6 +87,7 @@ func filesOf(t *testing.T, dir string) map[string]string {
 }
 
 func TestBackupRestore(t *testing.T) {
+	t.Setenv("SV_BACKUP_FILES", "true") // the files in the archive are the opt-in
 	envFile := filepath.Join(t.TempDir(), "server.env")
 	_ = os.WriteFile(envFile, []byte("SV_NAME=Test\n"), 0o640)
 	t.Setenv("SV_ENV_FILE", envFile)

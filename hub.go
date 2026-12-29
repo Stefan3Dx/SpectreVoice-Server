@@ -626,7 +626,7 @@ func (h *hub) handle(w http.ResponseWriter, r *http.Request) {
 		srv[k] = v
 	}
 	welcome := map[string]any{
-		"t": "welcome", "sid": ss.sid, "uid": uid, "token": h.s.makeToken(uid), "server": srv, "tier": h.s.lic.welcome(),
+		"t": "welcome", "sid": ss.sid, "uid": uid, "token": h.s.makeToken(uid), "server": srv, "tier": h.s.tierWelcome(),
 	}
 	if bot != nil {
 		welcome["bot"] = true

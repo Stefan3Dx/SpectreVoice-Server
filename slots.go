@@ -70,7 +70,7 @@ type limits struct {
 	MusicQueue     int    `json:"musicQueue"`
 }
 
-var allLimits = limits{Tier: "free", MaxUsers: baseUsers, AudioMax: 6, VideoMax: 8, FileMB: 500, ChannelFilesMB: 20480,
+var allLimits = limits{Tier: "free", MaxUsers: baseUsers, AudioMax: 6, VideoMax: 8, FileMB: 1024, ChannelFilesMB: 20480,
 	RecordMin: 0, Soundboard: 120, Cosmetics: true, MusicQueue: 500}
 
 // slotClaims: what the donation service signs. Tier "gift" is a donation's places; "time" is the service's clock
@@ -513,7 +513,7 @@ func (s *server) limits() limits { return s.lic.limits() }
 func (h *hub) licenseChanged() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	w := h.s.lic.welcome()
+	w := h.s.tierWelcome()
 	w["t"] = "tier"
 	h.broadcast(w, nil)
 }
@@ -584,4 +584,14 @@ func (s *server) licenseOp(ss *session, t string, m map[string]any) bool {
 	}
 	ss.send(s.lic.statusMsg())
 	return true
+}
+
+// tierWelcome: the welcome's tier part, with fileMB what an upload may really be (the server's setting under the
+// tier's), so apps check against the real limit and not a bigger one.
+func (s *server) tierWelcome() map[string]any {
+	lim := s.limits()
+	if s.cfg.files && s.cfg.fileMB > 0 && s.cfg.fileMB < lim.FileMB {
+		lim.FileMB = s.cfg.fileMB
+	}
+	return map[string]any{"limits": lim}
 }

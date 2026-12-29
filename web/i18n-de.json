@@ -515,5 +515,7 @@
  "dmYouBlocked": "Du hast {name} blockiert: keine privaten Nachrichten in beide Richtungen.",
  "maxVolume": "Maximale Lautstärke",
  "maxVolumeNote": "Keine Stimme wird lauter als das: Ein Husten oder ein Schrei wird sofort leiser gemacht (Streams behalten ihre eigene Lautstärke).",
- "maxOff": "aus"
+ "maxOff": "aus",
+ "fileTooBig": "{name} ist zu groß: dieser Server nimmt Dateien bis {max} an.",
+ "dmWebCap": "{name} ist größer als {max}: sende größere private Dateien über die App."
 }

@@ -65,6 +65,7 @@ CREATE INDEX IF NOT EXISTS chfiles_comm ON chfiles(comm);`)
 		return nil, err
 	}
 	cf := &channelFiles{s: s, dir: dir, db: s.store.db, pending: map[int64]bool{}}
+	cf.up.freeMin = s.cfg.fileFreeMB << 20
 	cf.sweepOrphans()
 	cf.sweepPartial()
 	return cf, nil
@@ -177,6 +178,26 @@ func (cf *channelFiles) isPending(id int64) bool {
 	cf.pendMu.Lock()
 	defer cf.pendMu.Unlock()
 	return cf.pending[id]
+}
+
+// pendingBytes: what uploads still going have reserved in their rows (nil-safe).
+func (cf *channelFiles) pendingBytes() int64 {
+	if cf == nil {
+		return 0
+	}
+	cf.pendMu.Lock()
+	ids := make([]any, 0, len(cf.pending))
+	for id := range cf.pending {
+		ids = append(ids, id)
+	}
+	cf.pendMu.Unlock()
+	var sum int64
+	for _, id := range ids {
+		var n int64
+		_ = cf.db.QueryRow(`SELECT size FROM chfiles WHERE id=?`, id).Scan(&n)
+		sum += n
+	}
+	return sum
 }
 
 func (cf *channelFiles) setPending(id int64) {
@@ -537,6 +558,11 @@ func (cf *channelFiles) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the server's space for files is full", http.StatusInsufficientStorage)
 		return
 	}
+	if cf.up.diskLow(cf.dir, reserve0(r.ContentLength, maxFile, left), cf.pendingBytes()+cf.s.files.reservedNow()) {
+		cf.upMu.Unlock()
+		http.Error(w, "the server's disk is nearly full", http.StatusInsufficientStorage)
+		return
+	}
 	// The row holds the most it may become until the upload ends (then its real size)
 	reserve := min(maxFile, left)
 	if r.ContentLength > 0 {
@@ -561,7 +587,7 @@ func (cf *channelFiles) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A trickling or stalled upload can't hold its reserved space for long (moving deadline, rate floor)
-	n, err := io.Copy(f, http.MaxBytesReader(w, io.NopCloser(cf.up.newUpReader(w, r.Body)), reserve))
+	n, err := io.Copy(f, http.MaxBytesReader(w, io.NopCloser(cf.up.newUpReader(w, r.Body, reserve)), reserve))
 	f.Close()
 	if err != nil {
 		cf.removeTree(id)
@@ -627,4 +653,13 @@ func (cf *channelFiles) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Name}))
 	http.ServeContent(w, r, "", time.UnixMilli(it.At), f)
+}
+
+// reserve0: the bytes an upload may take (its length when said, else the most allowed).
+func reserve0(contentLength, maxFile, left int64) int64 {
+	r := min(maxFile, left)
+	if contentLength > 0 {
+		r = min(r, contentLength)
+	}
+	return r
 }

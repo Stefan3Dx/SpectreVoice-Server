@@ -515,5 +515,7 @@
  "dmYouBlocked": "Letiltottad: {name}. Egyik irányban sincs privát üzenet.",
  "maxVolume": "Maximális hangerő",
  "maxVolumeNote": "Egyetlen hang sem szól ennél hangosabban: egy köhögést vagy kiabálást azonnal lehalkít (a streamek megtartják a saját hangerejüket).",
- "maxOff": "ki"
+ "maxOff": "ki",
+ "fileTooBig": "A(z) {name} túl nagy: ez a szerver legfeljebb {max} méretű fájlokat fogad.",
+ "dmWebCap": "A(z) {name} nagyobb, mint {max}: a nagyobb privát fájlokat az alkalmazásból küldd."
 }

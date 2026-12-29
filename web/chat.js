@@ -11,9 +11,10 @@
 //   mentions    @Name, completed from the people here; a line naming you is lit (ChatViews.kt mentions)
 // Other conversations (private ones) are another module's: messages whose "to" isn't c:/g: are left alone here.
 
-import { $, S, el, esc, send, toast, on, emit, store, api, me, may, SERVER_CHAT, openDialog, chLabel } from './core.js';
+import { $, S, el, esc, send, toast, on, emit, store, api, me, may, SERVER_CHAT, openDialog, chLabel, fmtSize } from './core.js';
 import { t, getLang } from './i18n.js';
 import { busSend } from './bus.js';
+import { fileMax, setFileMax, uploadVerdict } from './filelimit.js';
 import { avatar, javaHash } from './avatar.js';
 import { icon, setIcon } from './icons.js';
 
@@ -540,9 +541,11 @@ setIcon($('attach'), 'attach');
 setIcon($('sendBtn'), 'send');
 
 // POST /files (the apps' way): the server keeps it and gives /f/<id>/<name>; the link goes in the chat
+on('app:welcome', setFileMax);
 export function uploadChatFile(file) {
   const to = S.cur;
   if (!to || !file) return;
+  if (uploadVerdict(file.size, fileMax()) === 'fileTooBig') { toast(t('fileTooBig', { name: file.name, max: fmtSize(fileMax()) }), true); return; }
   const bar = el('div', { class: 'upload' }, el('span', { class: 'fname', text: file.name }), el('progress', { max: 1, value: 0 }));
   $('uploads').append(bar);
   const xhr = new XMLHttpRequest();

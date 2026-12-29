@@ -69,6 +69,8 @@ type config struct {
 	fileMB      int64
 	fileDays    int
 	fileQuota   int64
+	fileUserMB  int64
+	fileFreeMB  int64
 	cfQuota     int64 // MB all channel files may take
 	cfUserMB    int64 // MB one person's channel files may take on the server
 	fileSpaceMB int64
@@ -195,12 +197,14 @@ func main() {
 	flag.BoolVar(&cfg.updates, "updates", envBool("SV_UPDATES", false), "serve the apps' updates (Android direct APK, Windows MSI) from GitHub releases [SV_UPDATES]")
 	flag.StringVar(&cfg.ghApk, "updates-repo", env("SV_UPDATES_REPO", "Stefan3Dx/SpectreVoice-Releases"), "public GitHub repo of the apps' releases (a private one needs SV_GITHUB_TOKEN) [SV_UPDATES_REPO]")
 	flag.BoolVar(&cfg.files, "files", envBool("SV_FILES", true), "files shared in the chat [SV_FILES]")
-	flag.Int64Var(&cfg.fileMB, "file-max-mb", int64(envInt("SV_FILE_MAX_MB", 100)), "largest shared file, MB [SV_FILE_MAX_MB]")
+	flag.Int64Var(&cfg.fileMB, "file-max-mb", int64(envInt("SV_FILE_MAX_MB", 1024)), "largest shared file, MB [SV_FILE_MAX_MB]")
 	flag.IntVar(&cfg.fileDays, "file-days", envInt("SV_FILE_DAYS", 30), "days a shared file is kept [SV_FILE_DAYS]")
 	flag.Int64Var(&cfg.cfQuota, "cf-quota-mb", int64(envInt("SV_CF_QUOTA_MB", 10240)), "MB all channel files may take [SV_CF_QUOTA_MB]")
 	flag.Int64Var(&cfg.cfUserMB, "cf-user-mb", int64(envInt("SV_CF_USER_MB", 2048)), "MB one person's channel files may take [SV_CF_USER_MB]")
-	flag.Int64Var(&cfg.fileQuota, "file-quota-mb", int64(envInt("SV_FILE_QUOTA_MB", 5120)), "MB all shared files may take [SV_FILE_QUOTA_MB]")
-	flag.Int64Var(&cfg.fileSpaceMB, "file-space-mb", int64(envInt("SV_FILE_SPACE_MB", 1024)), "MB the chat files of one space may take (0: no limit but the total) [SV_FILE_SPACE_MB]")
+	flag.Int64Var(&cfg.fileQuota, "file-quota-mb", int64(envInt("SV_FILE_QUOTA_MB", 20480)), "MB all shared files may take [SV_FILE_QUOTA_MB]")
+	flag.Int64Var(&cfg.fileSpaceMB, "file-space-mb", int64(envInt("SV_FILE_SPACE_MB", 0)), "MB the chat files of one space may take (0: no limit but the total) [SV_FILE_SPACE_MB]")
+	flag.Int64Var(&cfg.fileUserMB, "file-user-mb", int64(envInt("SV_FILE_USER_MB", 5120)), "MB one person's shared files may take together (0: no limit) [SV_FILE_USER_MB]")
+	flag.Int64Var(&cfg.fileFreeMB, "file-free-mb", int64(envInt("SV_FILE_FREE_MB", 4096)), "MB of free disk an upload must leave; below it uploads are refused (0: not checked) [SV_FILE_FREE_MB]")
 	flag.IntVar(&cfg.maxSpaces, "max-spaces", envInt("SV_MAX_SPACES", 16), "bus spaces kept open at once [SV_MAX_SPACES]")
 	flag.StringVar(&cfg.playCreds, "play-credentials", env("SV_PLAY_CREDENTIALS", ""), "Google Play service account key file (JSON) for donations [SV_PLAY_CREDENTIALS]")
 	flag.StringVar(&cfg.playPkg, "play-package", env("SV_PLAY_PACKAGE", "io.github.stefan3dx.spectrevoice"), "the Play app's package [SV_PLAY_PACKAGE]")
@@ -241,6 +245,7 @@ func main() {
 	proxies := flag.String("trusted-proxies", env("SV_TRUSTED_PROXIES", ""), "reverse proxies besides this machine's own whose X-Forwarded-For counts (a proxy elsewhere on the LAN), addresses or CIDRs, comma separated [SV_TRUSTED_PROXIES]")
 	flag.Parse()
 	cfg.callRing = time.Duration(*callRing) * time.Second
+	legacyFileLimits(&cfg, env("SV_FILE_LIMITS", ""))
 	trustedProxies = parseTrustedProxies(*proxies)
 	cfg.udpMin, cfg.udpMax = uint(*udpMin), uint(*udpMax)
 	tvLoopbackOK = *tvLoop
@@ -504,7 +509,7 @@ func newServer(cfg config) (*server, error) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
 		}
-		s.files = &fileStore{dir: dir, maxSize: cfg.fileMB << 20, keep: time.Duration(cfg.fileDays) * 24 * time.Hour, quota: cfg.fileQuota << 20, spaceQuota: cfg.fileSpaceMB << 20}
+		s.files = &fileStore{dir: dir, maxSize: cfg.fileMB << 20, keep: time.Duration(cfg.fileDays) * 24 * time.Hour, quota: cfg.fileQuota << 20, spaceQuota: cfg.fileSpaceMB << 20, userQuota: cfg.fileUserMB << 20, freeMin: cfg.fileFreeMB << 20}
 		s.files.recount()
 		go s.files.sweep()
 	}

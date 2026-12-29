@@ -515,5 +515,7 @@
  "dmYouBlocked": "Hai bloccato {name}: niente messaggi privati in nessuna direzione.",
  "maxVolume": "Volume massimo",
  "maxVolumeNote": "Nessuna voce esce più forte di così: una tosse o un urlo viene abbassato subito (gli stream mantengono il proprio volume).",
- "maxOff": "spento"
+ "maxOff": "spento",
+ "fileTooBig": "{name} è troppo grande: questo server accetta file fino a {max}.",
+ "dmWebCap": "{name} supera {max}: invia i file privati più grandi dall'app."
 }

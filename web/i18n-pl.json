@@ -515,5 +515,7 @@
  "dmYouBlocked": "Zablokowano {name}: brak prywatnych wiadomości w obie strony.",
  "maxVolume": "Maksymalna głośność",
  "maxVolumeNote": "Żaden głos nie będzie głośniejszy: kaszel lub krzyk zostaje od razu ściszony (streamy zachowują własną głośność).",
- "maxOff": "wył."
+ "maxOff": "wył.",
+ "fileTooBig": "{name} jest za duży: ten serwer przyjmuje pliki do {max}.",
+ "dmWebCap": "{name} przekracza {max}: większe pliki prywatne wysyłaj z aplikacji."
 }
