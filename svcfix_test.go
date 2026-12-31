@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/x509"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -613,5 +614,109 @@ func TestWebClientFixesShape(t *testing.T) {
 	}
 	if !strings.Contains(str, "async function soundOnly(pc)") || !strings.Contains(str, "s.type !== 'inbound-rtp'") {
 		t.Fatal("streams.js: soundOnly missing")
+	}
+}
+
+// The music state carries the position (frozen while paused), the song's asker and the skip votes, and a `join`
+// tells everyone the bot's new channel (the apps' music dock).
+func TestMusicStatusFields(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("no ffmpeg")
+	}
+	ownerKey := newKey(t)
+	spki, _ := x509.MarshalPKIXPublicKey(&ownerKey.PublicKey)
+	s, hs := newTestServer(t, func(c *config) {
+		c.music = true
+		c.ytdlp = "ffmpeg"
+		c.ffmpeg = "ffmpeg"
+		c.owners = uidOf(spki)
+	})
+	ana, _ := dialV(t, hs, ownerKey, "Ana", "")
+	bob, _ := dialV(t, hs, newKey(t), "Bob", "")
+	cy, _ := dialV(t, hs, newKey(t), "Cy", "")
+	stop := make(chan struct{})
+	defer close(stop)
+	for _, c := range []*tclient{ana, bob, cy} {
+		go newVoiceClient(t, c).pump(stop)
+	}
+	time.Sleep(300 * time.Millisecond)
+	s.music.resolveFn = func(q string) (song, error) { return song{Title: "Ton", URL: "lavfi", Secs: 8}, nil }
+	ffmpegInput = func(u string) []string { return []string{"-f", "lavfi", "-i", "sine=frequency=440:duration=8"} }
+	defer func() { ffmpegInput = defaultFFmpegInput }()
+	lobby := "c:" + itoa(int(chanID(t, ana.wel, "Lobby")))
+	ana.send(map[string]any{"t": "say", "to": lobby, "text": "!play ceva"})
+	state := func(c *tclient) map[string]any {
+		c.t.Helper()
+		// the voice pump reads the same channel and may eat the answer: ask again until one is seen
+		for i := 0; i < 20; i++ {
+			c.send(map[string]any{"t": "music", "cmd": "queue"})
+			deadline := time.After(400 * time.Millisecond)
+		read:
+			for {
+				select {
+				case m := <-c.in:
+					if m["t"] == "music" && m["now"] != nil {
+						return m
+					}
+				case <-deadline:
+					break read
+				}
+			}
+		}
+		c.t.Fatal("no music state with a song")
+		return nil
+	}
+	pos := func(m map[string]any) float64 { p, _ := m["pos"].(float64); return p }
+	var m map[string]any
+	deadline := time.Now().Add(8 * time.Second)
+	for m = state(ana); pos(m) < 400; m = state(ana) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the position never grew: %v", m)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if now := m["now"].(map[string]any); now["uid"] != ana.uid {
+		t.Fatalf("the asker: %v, want %v", now["uid"], ana.uid)
+	}
+	if v, _ := m["votes"].(float64); v != 0 {
+		t.Fatalf("votes %v", m["votes"])
+	}
+	// a skip vote with three listeners (2 needed) is told
+	bob.send(map[string]any{"t": "music", "cmd": "skip"})
+	v := bob.wait(func(m map[string]any) bool { f, _ := m["votes"].(float64); return m["t"] == "music" && f == 1 })
+	if now, _ := v["now"].(map[string]any); now == nil {
+		t.Fatalf("the vote frame lost the song: %v", v)
+	}
+	// paused: the position stands still
+	ana.send(map[string]any{"t": "say", "to": lobby, "text": "!pause"})
+	for i := 0; i < 20 && state(ana)["paused"] != true; i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	time.Sleep(700 * time.Millisecond) // a frame in flight when the pause came
+	a := pos(state(ana))
+	time.Sleep(500 * time.Millisecond)
+	if b := pos(state(ana)); b-a > 20 { // one 20 ms frame may still be in flight
+		t.Fatalf("the position moved while paused: %v -> %v", a, b)
+	}
+	// someone neither boss nor in the bot's channel is refused (the app greys the buttons out for them)
+	afk := chanID(t, ana.wel, "AFK")
+	dan, _ := dialV(t, hs, newKey(t), "Dan", "")
+	dan.send(map[string]any{"t": "join", "ch": afk})
+	for i := 0; i < 100 && chOf(s, dan.sid) != afk; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	dan.send(map[string]any{"t": "music", "cmd": "pause"})
+	if e := dan.wait(isT("error")); e["op"] != "music" || e["why"] != "here" {
+		t.Fatalf("an outsider's pause: %v", e)
+	}
+	// `join` (the owner, elsewhere) sends a music frame with the new channel to everyone
+	ana.send(map[string]any{"t": "join", "ch": afk})
+	for i := 0; i < 100 && chOf(s, ana.sid) != afk; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	ana.send(map[string]any{"t": "music", "cmd": "join"})
+	j := dan.wait(func(m map[string]any) bool { c, _ := m["ch"].(float64); return m["t"] == "music" && int64(c) == afk })
+	if int64(j["ch"].(float64)) != afk {
+		t.Fatalf("join: the frame names ch %v, want %d", j["ch"], afk)
 	}
 }

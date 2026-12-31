@@ -3,6 +3,7 @@
 // voice channel like a person: its music comes in as its voice (voice.js), nothing to play here. The same commands
 // work in the chat (!play …). The server decides who may steer it ("music", or whoever asked for the song playing,
 // or a vote of half the channel to skip).
+// Newer servers also send pos (ms played), votes and now.uid (the asker); the desktop app uses them (a dock above the voice bar).
 //
 //	-> {"t":"music","cmd":"play"|"skip"|"pause"|"resume"|"stop"|"join"|"vol"|"queue","q":…}
 //	<- {"t":"music","sid","ch","now":SONG|null,"queue":[SONG…],"paused","volume"}   ({"t":"music"}: no bot)

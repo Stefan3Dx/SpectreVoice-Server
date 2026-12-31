@@ -10,6 +10,8 @@ package main
 //	!queue  !np  !vol 1-100  !join
 //	<- {"t":"music","cmd":"play","q":…}   the same from the apps' buttons
 //	<- {"t":"music","cmd":"play","q":…,"quiet":true}   a song whose title stays hidden (the guessing game)
+//	-> {"t":"music","sid","ch","now":{title,page?,by,uid?,secs?}|null,"queue":[…],"paused","volume","votes","pos"?}
+//	   pos = ms of the song played (frozen while paused); sent on every change, after a join and a skip vote
 //
 // Needs yt-dlp and ffmpeg (install.sh installs them). Nothing is kept on disk: ffmpeg streams into the bot.
 
@@ -51,7 +53,7 @@ type song struct {
 	URL   string `json:"-"`
 	Page  string `json:"page,omitempty"`
 	By    string `json:"by"`
-	ByUID string `json:"-"`
+	ByUID string `json:"uid,omitempty"` // the asker (uids are public in member frames); the apps tell "mine" from it
 	Secs  int    `json:"secs,omitempty"`
 	// Hidden: nobody is told what it is (the apps' "guess the song" plays it); its asker alone knows
 	Hidden bool `json:"-"`
@@ -82,6 +84,7 @@ type musicBot struct {
 	cancel  context.CancelFunc // the song playing
 	wake    chan struct{}
 	stopped bool
+	played  atomic.Int64 // 20 ms frames of the song sent so far (the position the apps show)
 }
 
 type musicBots struct {
@@ -250,7 +253,11 @@ func (b *musicBot) status() map[string]any {
 	for i, sg := range b.queue {
 		queue[i] = sg.shown()
 	}
-	return map[string]any{"t": "music", "sid": b.ss.sid, "ch": ch, "now": now, "queue": queue, "paused": b.paused, "volume": b.volume}
+	st := map[string]any{"t": "music", "sid": b.ss.sid, "ch": ch, "now": now, "queue": queue, "paused": b.paused, "volume": b.volume, "votes": len(b.votes)}
+	if now != nil {
+		st["pos"] = b.played.Load() * 20 // ms played; frozen while paused
+	}
+	return st
 }
 
 func (b *musicBot) tell() {
@@ -288,6 +295,7 @@ func (b *musicBot) run() {
 		// Paused with songs queued: not idle, the queue is kept for a !resume (only a much longer wait ends it)
 		waiting := b.paused && len(b.queue) > 0
 		b.now = next
+		b.played.Store(0)
 		b.votes = map[string]bool{}
 		b.mu.Unlock()
 		if next == nil && waiting {
@@ -419,6 +427,7 @@ func (b *musicBot) play(sg *song) error {
 		if err := b.track.WriteSample(media.Sample{Data: pkt, Duration: botFrame}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 			return err
 		}
+		b.played.Add(1)
 		s.voice.botHot(b.ss.sid)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -727,6 +736,7 @@ func (mb *musicBots) run(ss *session, _ int64, cmd, arg string, quiet bool) bool
 		h.memberChanged(b.ss)
 		h.mu.Unlock()
 		mb.s.voice.sync(old, ch)
+		b.tell() // the apps follow the bot's channel
 	case "skip", "s", "next":
 		if b == nil {
 			return true
@@ -744,6 +754,7 @@ func (mb *musicBots) run(ss *session, _ int64, cmd, arg string, quiet bool) bool
 			}
 		} else {
 			b.say(fmt.Sprintf("⏭ %s vrea mai departe (%d/%d)", name, got, need))
+			b.tell() // the votes so far
 		}
 	case "pause", "resume", "stop":
 		if b == nil {
